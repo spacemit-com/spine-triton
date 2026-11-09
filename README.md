@@ -90,6 +90,24 @@ pre-commit run
 pre-commit run --all-files
 ```
 
+## Contributing and Agent Workflows
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for branch naming, MR titles, coding
+conventions, verification and commit requirements. [AGENTS.md](AGENTS.md) is the
+shared project-rule entrypoint; [CLAUDE.md](CLAUDE.md) imports it.
+
+The [Agent Harness](.agents/README.md) indexes implementation/review roles,
+workflow prompts, build/performance/cleanup skills and shared run/delegation
+contracts. Read the selected file directly when runtime discovery is unavailable.
+Reusable configuration is versioned; local plans, logs and recovery archives in
+`.agents/workspace/` and `.agents/history/` remain ignored.
+
+Before building in an existing checkout, read the
+[build verification skill](.agents/skills/build-verify/SKILL.md): full build
+scripts can reset/clean the Triton submodule, and legacy lit configuration needs
+inspection before claiming test coverage. Preserve existing work and use the
+actual scripts/configuration for current dependency inputs.
+
 ## License
 
 spine-triton is licensed under the [MIT license](/LICENSE).
