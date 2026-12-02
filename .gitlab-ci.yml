@@ -26,6 +26,11 @@ workflow:
   rules:
     - if: $CI_MERGE_REQUEST_ID
       changes: &lint_paths
+        - .agents/**/*
+        - AGENTS.md
+        - CLAUDE.md
+        - CONTRIBUTING.md
+        - .gitignore
         - .gitlab-ci.yml
         - .pre-commit-config.yaml
         - .clang-format
@@ -68,6 +73,7 @@ lint:
         - ~/.cache/pip
   script:
     - python -m pre_commit run --all-files --show-diff-on-failure --color always
+    - python3 -m unittest discover -s scripts/ci/tests -p 'test_agent_harness.py'
 
 
 build-spine-mlir:

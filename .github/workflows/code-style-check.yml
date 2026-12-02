@@ -6,6 +6,12 @@ permissions:
 on:
   pull_request:
     paths:
+      - .agents/**
+      - AGENTS.md
+      - CLAUDE.md
+      - CONTRIBUTING.md
+      - .gitignore
+      - scripts/ci/**
       - .github/workflows/code-style-check.yml
       - .pre-commit-config.yaml
       - pyproject.toml
@@ -22,6 +28,12 @@ on:
       - main
       - master
     paths:
+      - .agents/**
+      - AGENTS.md
+      - CLAUDE.md
+      - CONTRIBUTING.md
+      - .gitignore
+      - scripts/ci/**
       - .github/workflows/code-style-check.yml
       - .pre-commit-config.yaml
       - pyproject.toml
@@ -72,6 +84,12 @@ jobs:
         with:
           separator: " "
           files: |
+            .agents/**
+            AGENTS.md
+            CLAUDE.md
+            CONTRIBUTING.md
+            .gitignore
+            scripts/ci/**
             .github/workflows/code-style-check.yml
             .pre-commit-config.yaml
             pyproject.toml
@@ -97,14 +115,19 @@ jobs:
       - name: Skip pre-commit when no tracked files changed
         if: github.event_name == 'pull_request' && steps.changed-files.outputs.any_changed != 'true'
         run: |
-          echo "No tracked Python/C/C++ style files changed in this pull request."
+          echo "No files covered by the configured checks changed in this pull request."
 
       - name: Run pre-commit on all files
         if: github.event_name != 'pull_request'
         run: |
           python -m pre_commit run --all-files --verbose
 
-      - name: Print diff if pre-commit failed
+      - name: Check agent harness and test checker
+        run: |
+          python3 scripts/ci/check_agent_harness.py
+          python3 -m unittest discover -s scripts/ci/tests -p 'test_agent_harness.py'
+
+      - name: Print diff if checks failed
         if: failure()
         run: |
           git diff

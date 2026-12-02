@@ -17,6 +17,16 @@ repos:
       - id: detect-private-key
       - id: debug-statements
 
+  - repo: local
+    hooks:
+      - id: agent-harness
+        name: check agent harness
+        entry: python3 scripts/ci/check_agent_harness.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        files: '^([.]agents/|AGENTS[.]md$|CLAUDE[.]md$|CONTRIBUTING[.]md$|[.]gitignore$|scripts/ci/check_agent_harness[.]py$|scripts/ci/tests/test_agent_harness[.]py$)'
+
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.1
     hooks:

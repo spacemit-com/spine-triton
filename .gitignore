@@ -14,3 +14,19 @@ backend/mlir_core/*
 # spert headers are vendored into backend/include at package time from the
 # spine-runtime submodule (setup.py); ExecutionEngine/ stays tracked.
 backend/include/SpineRuntime/*
+
+# Version reusable agent configuration; keep task records and local clients private.
+/.agents/*
+!/.agents/README.md
+!/.agents/agents/
+!/.agents/prompts/
+!/.agents/shared/
+!/.agents/skills/
+!/.agents/skills/**
+/.agents/workspace/
+/.agents/history/
+/.claude/
+/.codex/
+/.copilot/
+/.venv/
+__pycache__/
