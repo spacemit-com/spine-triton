@@ -36,6 +36,7 @@
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
@@ -156,6 +157,9 @@ public:
     pm.addPass(createTritonArithToLinalgPass(/*tensorPtrToLinalg=*/true));
     pm.addPass(createScfbufferStandardizedPass());
 
+    // Fuse tensor producers while masked loads and stores still carry their
+    // bounds.
+    pm.addPass(createLinalgElementwiseOpFusionPass());
     pm.addPass(createStructuredToMemrefPass());
     pm.addPass(createUnstructuredToMemrefPass());
     pm.addPass(createTritonPtrToMemrefPass());

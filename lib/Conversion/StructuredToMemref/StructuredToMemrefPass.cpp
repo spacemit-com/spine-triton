@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Ptr/IR/PtrAttrs.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 
@@ -312,6 +313,202 @@ public:
     if (failed(
             applyPartialConversion(moduleOp, target, std::move(patterns0)))) {
       signalPassFailure();
+    }
+
+    // Full-tile direct lowering fixup: the arith->linalg conversion uses the
+    // first operand of the elementwise op as the generic's outs (an
+    // in-place-write convention that relies on tts loads materializing into
+    // writable scratch buffers). When the load took the copy-free direct
+    // path (to_tensor of an input view, non-writable), rewriting the outs in
+    // place would write into a read-only alias of kernel input. Replace such
+    // outs with tensor.empty so the generic produces a fresh tensor; the
+    // value is then written out by the direct store path
+    // (materialize_in_destination into the output view) or by the regular
+    // bufferization flow.
+    moduleOp.walk([&](linalg::GenericOp genericOp) {
+      SmallVector<Value> newOutputs;
+      bool changed = false;
+      for (Value out : genericOp.getOutputs()) {
+        if (auto toTensor = out.getDefiningOp<bufferization::ToTensorOp>()) {
+          if (!toTensor.getWritable()) {
+            auto outType = dyn_cast<RankedTensorType>(out.getType());
+            if (!outType)
+              continue;
+            OpBuilder b(genericOp);
+            SmallVector<Value> dynSizes;
+            for (int64_t i = 0; i < outType.getRank(); ++i) {
+              if (outType.isDynamicDim(i)) {
+                dynSizes.push_back(
+                    tensor::DimOp::create(b, genericOp.getLoc(), out, i));
+              }
+            }
+            Value empty = tensor::EmptyOp::create(b, genericOp.getLoc(),
+                                                  outType, dynSizes);
+            newOutputs.push_back(empty);
+            changed = true;
+            continue;
+          }
+        }
+        newOutputs.push_back(out);
+      }
+      if (!changed)
+        return;
+
+      OpBuilder b(genericOp);
+      auto newOp = linalg::GenericOp::create(
+          b, genericOp.getLoc(), genericOp->getResultTypes(),
+          genericOp.getInputs(), newOutputs, genericOp.getIndexingMapsAttr(),
+          genericOp.getIteratorTypes(), genericOp.getDocAttr(),
+          genericOp.getLibraryCallAttr());
+      IRMapping mapping;
+      genericOp.getRegion().cloneInto(&newOp.getRegion(), mapping);
+      for (auto [oldRes, newRes] :
+           llvm::zip(genericOp.getResults(), newOp.getResults())) {
+        oldRes.replaceAllUsesWith(newRes);
+      }
+      genericOp.erase();
+    });
+
+    // Masked elemwise clamp lowering (copy-tax fix): the five-piece pattern
+    // (alloc + fill + copy-in per masked load -> generic -> materialize)
+    // costs one DDR round trip per tensor operand (measured 2.06x on
+    // dual-input elemwise at 8M f32 on k3; ablation in
+    // elemwise_ir_1127/mask_diff_data.md). When a generic's every tensor
+    // input is produced by the five-piece (to_tensor(alloc) where alloc is
+    // copy-fed from a clamped source subview), rewrite the chain to the
+    // ablation-verified clamped form: generic reads clamped source views
+    // directly (pure memref ins, scalar inputs pass through) and writes the
+    // clamped output view (pure memref outs), deleting the scratch
+    // alloc/fill/copy. Masked-out lanes are never read and never written:
+    // for ragged tails the same elements are written as before.
+    // Tensor fusion has already combined the arithmetic. Only match the
+    // bounded input and output views of the remaining pointwise generic.
+    struct ScratchInput {
+      bufferization::ToTensorOp tensor;
+      memref::SubViewOp target;
+      memref::CopyOp copy;
+      SmallVector<linalg::FillOp> fills;
+    };
+    struct ClampMatch {
+      linalg::GenericOp genericOp;
+      SmallVector<ScratchInput> scratch;
+      // Scalar inputs (constants) in input order, interleaved with views:
+      // newInputs[i] is either a source subview result or a scalar value.
+      SmallVector<Value> newInputs;
+      bufferization::MaterializeInDestinationOp mat;
+      tensor::ExtractSliceOp slice;
+    };
+    SmallVector<ClampMatch, 4> matches;
+
+    moduleOp.walk([&](linalg::GenericOp genericOp) {
+      if (genericOp->getNumResults() != 1 || !genericOp->hasOneUse() ||
+          genericOp.getNumLoops() != 1 && genericOp.getNumLoops() != 2 ||
+          !genericOp.isAllParallelLoops() ||
+          genericOp.getOutputs().size() != 1 ||
+          genericOp.payloadUsesValueFromOperand(
+              genericOp.getDpsInitOperand(0)) ||
+          !genericOp.getIndexingMapsArray().back().isIdentity())
+        return;
+
+      Value result = genericOp.getResult(0);
+      auto slice = dyn_cast<tensor::ExtractSliceOp>(*result.getUsers().begin());
+      if (slice) {
+        if (!slice->hasOneUse() || !slice.hasZeroOffset() ||
+            !slice.hasUnitStride())
+          return;
+        result = slice.getResult();
+      }
+      auto mat = dyn_cast<bufferization::MaterializeInDestinationOp>(
+          *result.getUsers().begin());
+      if (!mat || mat.getSource() != result)
+        return;
+      auto dst = mat.getDest().getDefiningOp<memref::SubViewOp>();
+      if (!dst || (slice && slice.getMixedSizes() != dst.getMixedSizes()))
+        return;
+
+      ClampMatch m;
+      m.genericOp = genericOp;
+      m.mat = mat;
+      m.slice = slice;
+      for (auto [in, map] :
+           llvm::zip(genericOp.getInputs(), genericOp.getIndexingMapsArray())) {
+        if (!isa<RankedTensorType>(in.getType())) {
+          // Scalar passthrough (e.g. the f32 zero of maximumf).
+          m.newInputs.push_back(in);
+          continue;
+        }
+        if (!map.isIdentity())
+          return;
+        auto tt = in.getDefiningOp<bufferization::ToTensorOp>();
+        if (!tt || !llvm::all_of(tt->getUsers(), [&](Operation *user) {
+              return user == genericOp;
+            }))
+          return;
+        auto allocOp = tt.getBuffer().getDefiningOp<memref::AllocOp>();
+        if (!allocOp)
+          return;
+        ScratchInput scratch{tt, {}, {}, {}};
+        for (Operation *user : allocOp->getUsers()) {
+          if (user == tt)
+            continue;
+          if (auto fill = dyn_cast<linalg::FillOp>(user)) {
+            scratch.fills.push_back(fill);
+            continue;
+          }
+          auto target = dyn_cast<memref::SubViewOp>(user);
+          if (scratch.target || !target || !target->hasOneUse() ||
+              !target.hasZeroOffset() || !target.hasUnitStride())
+            return;
+          auto copy = dyn_cast<memref::CopyOp>(*target->getUsers().begin());
+          if (!copy || copy.getTarget() != target)
+            return;
+          scratch.target = target;
+          scratch.copy = copy;
+        }
+        if (!scratch.copy)
+          return;
+        auto src = scratch.copy.getSource().getDefiningOp<memref::SubViewOp>();
+        if (!src || src.getMixedSizes() != dst.getMixedSizes() ||
+            scratch.target.getMixedSizes() != dst.getMixedSizes())
+          return;
+        m.newInputs.push_back(src);
+        if (llvm::none_of(m.scratch, [&](const ScratchInput &other) {
+              return other.tensor == tt;
+            }))
+          m.scratch.push_back(std::move(scratch));
+      }
+      if (!m.scratch.empty())
+        matches.push_back(std::move(m));
+    });
+
+    // Rewrite all collected matches outside the walk.
+    for (auto &m : matches) {
+
+      OpBuilder b(m.mat);
+
+      auto newOp = linalg::GenericOp::create(
+          b, m.genericOp.getLoc(), TypeRange{}, m.newInputs,
+          ValueRange{m.mat.getDest()}, m.genericOp.getIndexingMapsAttr(),
+          m.genericOp.getIteratorTypes(), m.genericOp.getDocAttr(),
+          m.genericOp.getLibraryCallAttr());
+      IRMapping mapping;
+      m.genericOp.getRegion().cloneInto(&newOp.getRegion(), mapping);
+
+      m.mat.erase();
+      if (m.slice)
+        m.slice.erase();
+      m.genericOp.erase();
+
+      for (auto &scratch : m.scratch) {
+        auto alloc =
+            scratch.tensor.getBuffer().getDefiningOp<memref::AllocOp>();
+        scratch.tensor.erase();
+        scratch.copy.erase();
+        scratch.target.erase();
+        for (auto fill : scratch.fills)
+          fill.erase();
+        alloc.erase();
+      }
     }
 
     RewritePatternSet cleanupPatterns(&getContext());

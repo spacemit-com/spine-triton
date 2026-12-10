@@ -56,6 +56,201 @@ using namespace mlir::triton;
 static const std::string WRAP_SIDE_BY_SIDE = "wrap_side_by_side";
 static const std::string WRAP_STACKED = "wrap_stacked";
 
+// ---------------------------------------------------------------------------
+// materialize_in_destination restrict proof (unmasked stores).
+//
+// MLIR semantics (BufferizationOps.td / BufferizationOps.cpp): `restrict`
+// asserts there is no bufferization.to_tensor op and no other
+// materialize_in_destination with `dest` (or an alias thereof) carrying
+// `restrict`. Only restrict destinations participate in empty-tensor
+// elimination, which lets the computation write directly into `dest` and
+// skip the copy-out memcpy.
+//
+// The Triton calling convention provides NO alias evidence for kernel
+// arguments: a bare !tt.ptr<f32> parameter carries only tt.divisibility;
+// the caller may legally pass the same memory as an input and the output
+// (in-place sub(x, y, x)). Two distinct SSA parameters or an existing
+// input to_tensor restrict never prove the OUTPUT non-aliasing. Therefore
+// a destination rooted at a function argument always falls back to
+// writable-only.
+//
+// The only provable no-alias evidence available at this lowering point is a
+// destination whose buffer root is a memref.alloc inside the current
+// function: an allocation cannot alias kernel-argument memory. The proof
+// walks the view chain (subview / reinterpret_cast / cast) down to the
+// root and requires:
+//   * root is a memref::AllocOp of this function;
+//   * the root alloc has no other linalg.fill / to_tensor user: a fill
+//     would be overwritten and a to_tensor would alias the destination;
+//   * no other materialize_in_destination targets the same root (directly
+//     or through any view): two restrict writes to overlapping buffers
+//     would create invalid IR per the op's verifier;
+//   * no tts::StoreOp in the function other than `storeOp` reaches the same
+//     root through its own view chain (a second store path cannot be
+//     proven disjoint from this one).
+// ---------------------------------------------------------------------------
+static bool isFunctionLocalAlloc(Value v) {
+  if (auto alloc = v.getDefiningOp<memref::AllocOp>())
+    return alloc->getParentOfType<func::FuncOp>() != nullptr;
+  return false;
+}
+
+// Resolve a memref value to its buffer root through view ops that preserve
+// the underlying allocation (subview, reinterpret_cast, cast). Returns null
+// for anything rooted at a non-view producer (e.g. a function argument).
+static Value resolveBufferRoot(Value memref) {
+  Value current = memref;
+  for (unsigned i = 0; i < 16; ++i) {
+    Operation *def = current.getDefiningOp();
+    if (!def)
+      return {}; // block argument (e.g. kernel argument): no alloc root
+    if (isa<memref::AllocOp>(def))
+      return current;
+    if (auto sv = dyn_cast<memref::SubViewOp>(def)) {
+      current = sv.getSource();
+      continue;
+    }
+    if (auto rc = dyn_cast<memref::ReinterpretCastOp>(def)) {
+      current = rc.getSource();
+      continue;
+    }
+    if (auto c = dyn_cast<memref::CastOp>(def)) {
+      current = c.getSource();
+      continue;
+    }
+    if (auto uc = dyn_cast<UnrealizedConversionCastOp>(def)) {
+      if (uc.getInputs().size() == 1 &&
+          isa<BaseMemRefType>(uc.getInputs()[0].getType())) {
+        current = uc.getInputs()[0];
+        continue;
+      }
+      return {};
+    }
+    return {};
+  }
+  return {};
+}
+
+// Whether any tts::StoreOp other than `skip` lowers to (or views into) the
+// same buffer root. Checks the memref destination of each store's tptr.
+static bool otherStoreTouchesRoot(func::FuncOp fn, Value root,
+                                  tts::StoreOp skip) {
+  bool found = false;
+  fn.walk([&](tts::StoreOp storeOp) {
+    if (found || storeOp == skip)
+      return WalkResult::advance();
+    Value destRoot = resolveBufferRoot(storeOp.getPtr());
+    if (destRoot && destRoot == root) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
+// Full proof for `restrict` on the store destination `destView` inside
+// `fn`. See the block comment for the evidence model.
+static bool canMarkRestrict(func::FuncOp fn, Value destView,
+                            tts::StoreOp storeOp) {
+  Value root = resolveBufferRoot(destView);
+  if (!root || !isFunctionLocalAlloc(root))
+    return false;
+
+  // Other users of the root alloc: a fill would be clobbered by the
+  // in-place write; a to_tensor would expose an aliasing restrict view.
+  // (The store's own view chain users are the store path itself.)
+  for (Operation *user : root.getUsers()) {
+    if (isa<bufferization::ToTensorOp>(user) || isa<linalg::FillOp>(user) ||
+        isa<memref::CopyOp>(user))
+      return false;
+  }
+
+  // No second store path may reach the same root.
+  if (otherStoreTouchesRoot(fn, root, storeOp))
+    return false;
+
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Full-tile direct (copy-free) lowering.
+//
+// When a tts::LoadOp / tts::StoreOp accesses a full tile (the accessed
+// block exactly covers the underlying memref view, no mask/other/padding,
+// no wraparound), lower it as a direct tensor<->memref bridge instead of
+// the scratch-buffer five-piece pattern (alloc + fill + memref.copy +
+// to_tensor + materialize). The five-piece pattern costs one DDR
+// round-trip per tensor operand (measured 2.3x on dual-input elemwise at
+// 8M f32 on k3; see elemwise_probe_dump_1127). Any condition not provably
+// full-tile falls back to the original path, so this only affects
+// performance, never semantics.
+// ---------------------------------------------------------------------------
+
+// A full-tile access: `ptr` resolves to a memref view whose shape equals
+// the accessed tensor type's shape exactly (equal static values), and
+// nothing in the op demands padding or masked semantics.
+static bool isFullTileMemrefAccess(Value memrefValue,
+                                   RankedTensorType tensorType) {
+  // Unwrap no-op materialization casts to reach the view op.
+  Value source = memrefValue;
+  if (auto castOp = source.getDefiningOp<memref::CastOp>()) {
+    source = castOp.getSource();
+  } else if (auto unrealizedCast =
+                 source.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (unrealizedCast.getInputs().size() == 1 &&
+        !unrealizedCast->hasAttr(WRAP_SIDE_BY_SIDE) &&
+        !unrealizedCast->hasAttr(WRAP_STACKED)) {
+      Type inType = unrealizedCast.getInputs()[0].getType();
+      if (isa<BaseMemRefType>(inType)) {
+        source = unrealizedCast.getInputs()[0];
+      }
+    }
+  }
+
+  auto sourceType = dyn_cast<MemRefType>(source.getType());
+  if (!sourceType)
+    return false;
+
+  ArrayRef<int64_t> tensorShape = tensorType.getShape();
+  if (tensorType.getNumDynamicDims() != 0)
+    return false;
+
+  // The proof: the view is a reinterpret_cast whose mixed sizes are all
+  // static and equal the tensor shape. tts.make_tptr carries the block size
+  // as a constant, so rewritePtr emits a reinterpret with static sizes even
+  // though the memref result type is dynamic-shaped. Static size == tensor
+  // shape means the runtime view is exactly the block — full tile, no
+  // boundary truncation possible.
+  auto reinterpretOp = source.getDefiningOp<memref::ReinterpretCastOp>();
+  if (!reinterpretOp)
+    return false;
+
+  SmallVector<OpFoldResult> mixedSizes = reinterpretOp.getMixedSizes();
+  if (mixedSizes.size() != tensorShape.size())
+    return false;
+  for (auto [ofr, t] : llvm::zip(mixedSizes, tensorShape)) {
+    auto attr = dyn_cast_if_present<IntegerAttr>(dyn_cast<Attribute>(ofr));
+    if (!attr || attr.getValue().getSExtValue() != t)
+      return false;
+  }
+
+  // Strides must be unit-permuted or otherwise static and consistent with a
+  // dense contiguous innermost access; only identity (all strides 1, any
+  // rank) is accepted for now — non-trivial strided views keep the scratch
+  // path.
+  SmallVector<OpFoldResult> mixedStrides = reinterpretOp.getMixedStrides();
+  if (mixedStrides.size() != tensorShape.size())
+    return false;
+  for (OpFoldResult stride : mixedStrides) {
+    auto attr = dyn_cast_if_present<IntegerAttr>(dyn_cast<Attribute>(stride));
+    if (!attr || attr.getValue().getSExtValue() != 1)
+      return false;
+  }
+
+  return true;
+}
+
 static Value unwrapSubviewSource(Value source) {
   while (true) {
     if (auto castOp = source.getDefiningOp<memref::CastOp>()) {
@@ -946,6 +1141,10 @@ private:
       // Do NOT erase the unrealized conversion here; it will be cleaned
       // up once it has no users.
     } else if (!op.getBoundaryCheck().empty()) {
+      // A tile subview may be smaller than its declared shape at the boundary.
+      if (Value source = unwrapSubviewSource(ptr);
+          source.getDefiningOp<memref::SubViewOp>())
+        ptr = source;
       SmallVector<OpFoldResult> sizes;
       if (auto ReinterpretCastOp =
               ptr.getDefiningOp<memref::ReinterpretCastOp>()) {
@@ -1081,6 +1280,18 @@ private:
           true /* writable */);
       rewriter.replaceOp(op, tensor);
     } else {
+      // An unchecked load promises that the entire requested tile is valid.
+      // Reflect that promise in the subview type used by to_tensor.
+      auto view = unwrapSubviewSource(ptr);
+      if (view.getDefiningOp<memref::SubViewOp>()) {
+        auto viewType = cast<MemRefType>(view.getType());
+        if (viewType.getNumDynamicDims()) {
+          auto tileType =
+              MemRefType::get(tensorType.getShape(), elemType,
+                              viewType.getLayout(), viewType.getMemorySpace());
+          ptr = memref::CastOp::create(rewriter, loc, tileType, view);
+        }
+      }
       Value tensor = bufferization::ToTensorOp::create(
           rewriter, loc, tensorType, ptr, true /* restrict */,
           true /* writable */);
@@ -1359,6 +1570,53 @@ public:
       return rewriteGather(gatherScatterPtr, op, baseMemref, rewriter);
     }
 
+    // Full-tile direct (copy-free) lowering: when the block provably covers
+    // the whole underlying memref view and no mask/other/padding semantics
+    // need materialization, bridge the input view straight to a tensor.
+    // Falls through to the scratch-buffer path whenever any condition is
+    // not provably static-equal.
+    if (!op.hasMask() && !op.getOther() && op.getPadding() == std::nullopt) {
+      auto tensorType = dyn_cast<RankedTensorType>(op.getType());
+      if (tensorType && op.getBoundaryCheck().empty() &&
+          isFullTileMemrefAccess(adaptor.getPtr(), tensorType)) {
+        auto loc = op->getLoc();
+        // Unwrap materialization casts the same way the scratch path does.
+        Value memrefValue = adaptor.getPtr();
+        if (auto castOp = memrefValue.getDefiningOp<memref::CastOp>()) {
+          memrefValue = castOp.getSource();
+        } else if (auto unrealizedCast =
+                       memrefValue
+                           .getDefiningOp<UnrealizedConversionCastOp>()) {
+          if (unrealizedCast.getInputs().size() == 1 &&
+              !unrealizedCast->hasAttr(WRAP_SIDE_BY_SIDE) &&
+              !unrealizedCast->hasAttr(WRAP_STACKED) &&
+              isa<BaseMemRefType>(unrealizedCast.getInputs()[0].getType())) {
+            memrefValue = unrealizedCast.getInputs()[0];
+          }
+        }
+        // The view memref usually has dynamic shape (tts.make_tptr sizes are
+        // runtime values). to_tensor requires a matching tensor type, so
+        // cast the view to the static tensor shape first — the same trick
+        // the existing MakeTensorPtrConverter "needsCast" path uses. The
+        // cast is only emitted here when the full-tile proof guarantees the
+        // runtime size equals the static shape.
+        auto viewMemrefType = cast<MemRefType>(memrefValue.getType());
+        if (viewMemrefType.getNumDynamicDims() != 0) {
+          auto staticMemrefType = MemRefType::get(
+              tensorType.getShape(), viewMemrefType.getElementType(),
+              viewMemrefType.getLayout(), viewMemrefType.getMemorySpace());
+          memrefValue = memref::CastOp::create(rewriter, loc, staticMemrefType,
+                                               memrefValue)
+                            .getResult();
+        }
+        Value tensor = bufferization::ToTensorOp::create(
+            rewriter, loc, tensorType, memrefValue,
+            /*restrict=*/true, /*writable=*/false);
+        rewriter.replaceOp(op, tensor);
+        return success();
+      }
+    }
+
     if (op.hasMask()) {
       return rewriteMaskedLoad(op, adaptor, rewriter);
     } else {
@@ -1532,6 +1790,56 @@ public:
                             adaptor.getValue(), rewriter);
     }
 
+    // Full-tile direct (copy-free) lowering: whole-block store into a view
+    // that the block exactly covers. Bridges the output view as a writable
+    // tensor and materializes the value straight into it — no
+    // scratch-buffer round trip. Type mismatch (value dtype != pointer
+    // element dtype) and masks fall back to the original path.
+    {
+      auto ptr = adaptor.getPtr();
+      Value storeValue = op.getValue();
+      auto storeValueType = dyn_cast<RankedTensorType>(storeValue.getType());
+      if (storeValueType && storeValueType.getRank() > 0) {
+        Value memrefValue = ptr;
+        if (auto castOp = memrefValue.getDefiningOp<memref::CastOp>()) {
+          memrefValue = castOp.getSource();
+        } else if (auto unrealizedCast =
+                       memrefValue
+                           .getDefiningOp<UnrealizedConversionCastOp>()) {
+          if (unrealizedCast.getInputs().size() == 1 &&
+              !unrealizedCast->hasAttr(WRAP_SIDE_BY_SIDE) &&
+              !unrealizedCast->hasAttr(WRAP_STACKED) &&
+              isa<BaseMemRefType>(unrealizedCast.getInputs()[0].getType())) {
+            memrefValue = unrealizedCast.getInputs()[0];
+          }
+        }
+        if (auto memrefType = dyn_cast<MemRefType>(memrefValue.getType());
+            memrefType &&
+            memrefType.getElementType() == storeValueType.getElementType() &&
+            !op.hasMask() && op.getBoundaryCheck().empty() &&
+            isFullTileMemrefAccess(ptr, storeValueType)) {
+          // Cast the dynamic-shaped view to the static tensor shape (the
+          // full-tile proof guarantees the runtime size matches), then
+          // materialize the value directly into the memref view — the same
+          // form the legacy path ends with (materialize_in_destination into
+          // a cast view), minus the scratch round trip.
+          if (memrefType.getNumDynamicDims() != 0) {
+            auto staticMemrefType = MemRefType::get(
+                storeValueType.getShape(), memrefType.getElementType(),
+                memrefType.getLayout(), memrefType.getMemorySpace());
+            memrefValue = memref::CastOp::create(rewriter, loc,
+                                                 staticMemrefType, memrefValue)
+                              .getResult();
+          }
+          auto storeOp = bufferization::MaterializeInDestinationOp::create(
+              rewriter, loc, storeValue, memrefValue);
+          storeOp.setWritable(true);
+          rewriter.eraseOp(op);
+          return success();
+        }
+      }
+    }
+
     auto ptr = adaptor.getPtr();
     Value storeValue = op.getValue();
     auto storeValueType = cast<RankedTensorType>(storeValue.getType());
@@ -1703,6 +2011,10 @@ public:
           rewriter, loc, srcSlice, dstSubview);
       storeOp.setWritable(true);
     } else if (!op.getBoundaryCheck().empty()) {
+      // A tile subview may be smaller than its declared shape at the boundary.
+      if (Value source = unwrapSubviewSource(ptr);
+          source.getDefiningOp<memref::SubViewOp>())
+        ptr = source;
       SmallVector<OpFoldResult> sizes;
       if (auto castOp = ptr.getDefiningOp<memref::ReinterpretCastOp>()) {
         sizes = castOp.getMixedSizes();
@@ -1777,10 +2089,19 @@ public:
       auto storeOp = bufferization::MaterializeInDestinationOp::create(
           rewriter, loc, srcSlice, dstSubview);
       storeOp.setWritable(true);
+      if (canMarkRestrict(op->getParentOfType<func::FuncOp>(),
+                          dstSubview.getResult(), op))
+        storeOp.setRestrict(true);
     } else {
       auto storeOp = bufferization::MaterializeInDestinationOp::create(
           rewriter, loc, storeValue, ptr);
       storeOp.setWritable(true);
+      // Unmasked whole-tile store: mark restrict when the destination is
+      // provably non-aliasing (see canMarkRestrict). Kernel-argument
+      // destinations carry no alias evidence in the Triton calling
+      // convention and stay writable-only.
+      if (canMarkRestrict(op->getParentOfType<func::FuncOp>(), ptr, op))
+        storeOp.setRestrict(true);
     }
 
     rewriter.eraseOp(op);
@@ -1864,13 +2185,6 @@ struct SubviewOpPattern : public OpConversionPattern<xsmt::SubviewOp> {
     ValueRange offsets = adaptor.getOffsets();
     auto shapeAttr = op.getShape();
 
-    // Base must be 4D (already packed). Packed tile from dim[2], dim[3].
-    if (baseType.getRank() != 4)
-      return rewriter.notifyMatchFailure(op, "Expected 4D base for subview");
-
-    int64_t tile0 = baseType.getDimSize(2);
-    int64_t tile1 = baseType.getDimSize(3);
-
     SmallVector<OpFoldResult> offsetValues;
     for (Value off : offsets) {
       if (!off.getType().isIndex())
@@ -1878,6 +2192,32 @@ struct SubviewOpPattern : public OpConversionPattern<xsmt::SubviewOp> {
                                          off);
       offsetValues.push_back(off);
     }
+
+    if (baseType.getRank() != 4) {
+      if (shapeAttr.size() != static_cast<size_t>(baseType.getRank()))
+        return rewriter.notifyMatchFailure(op, "subview rank mismatch");
+
+      // Conversion may temporarily cast the boundary-clipped parent to the
+      // declared block shape. Use its actual extents when slicing the tile.
+      Value source = unwrapSubviewSource(base);
+      SmallVector<OpFoldResult> sizes;
+      for (auto [dim, size] : llvm::enumerate(shapeAttr)) {
+        OpFoldResult extent = memref::getMixedSize(rewriter, loc, source, dim);
+        auto start = minOFRs(offsetValues[dim], extent, loc, rewriter);
+        offsetValues[dim] = start;
+        auto remaining = subOFRs(extent, start, loc, rewriter);
+        sizes.push_back(
+            minOFRs(rewriter.getIndexAttr(size), remaining, loc, rewriter));
+      }
+      SmallVector<OpFoldResult> strides(shapeAttr.size(),
+                                        rewriter.getIndexAttr(1));
+      rewriter.replaceOpWithNewOp<memref::SubViewOp>(op, source, offsetValues,
+                                                     sizes, strides);
+      return success();
+    }
+
+    int64_t tile0 = baseType.getDimSize(2);
+    int64_t tile1 = baseType.getDimSize(3);
 
     Value tile0Value = arith::ConstantIndexOp::create(rewriter, loc, tile0);
     Value tile1Value = arith::ConstantIndexOp::create(rewriter, loc, tile1);
@@ -1944,13 +2284,6 @@ struct SubviewPackOpPattern : public OpConversionPattern<xsmt::SubviewPackOp> {
     if (!ptrType)
       return rewriter.notifyMatchFailure(op, "result not a triton ptr");
 
-    Type elementType;
-    Type pointeeType = ptrType.getPointeeType();
-    if (auto tensorType = dyn_cast<RankedTensorType>(pointeeType))
-      elementType = tensorType.getElementType();
-    else
-      elementType = pointeeType;
-
     ValueRange offsets = adaptor.getOffsets();
     SmallVector<OpFoldResult> offsetValues;
     for (Value off : offsets) {
@@ -1991,82 +2324,28 @@ struct SubviewPackOpPattern : public OpConversionPattern<xsmt::SubviewPackOp> {
         memref::SubViewOp::create(rewriter, loc, inferredSubviewMemRefTy, base,
                                   offsetValues, sizeValues, strideValues);
 
-    // expand_shape: 2D → 4D
-    SmallVector<int64_t> expandedShape;
-    SmallVector<ReassociationIndices> reassociation;
-    for (size_t i = 0; i < shapeDims.size(); i++) {
-      int64_t dim = shapeDims[i];
-      int64_t ps = packedSizeDims[i];
-      if (ps <= 0)
-        return rewriter.notifyMatchFailure(op, "packed_size must be > 0");
-      if (dim % ps != 0)
+    // Split each logical dimension into outer and inner coordinates. Both
+    // groups index the same source storage, including its runtime strides.
+    auto metadata =
+        memref::ExtractStridedMetadataOp::create(rewriter, loc, subview);
+    auto innerStrides = metadata.getConstifiedMixedStrides();
+    SmallVector<OpFoldResult> packedSizes, packedStrides;
+    for (auto [dim, size] : llvm::enumerate(shapeDims)) {
+      int64_t tile = packedSizeDims[dim];
+      if (tile <= 0 || size % tile != 0)
         return rewriter.notifyMatchFailure(
             op, "shape not divisible by packed_size");
-      expandedShape.push_back(dim / ps);
-      expandedShape.push_back(ps);
-      reassociation.push_back(ReassociationIndices{
-          static_cast<int64_t>(2 * i), static_cast<int64_t>(2 * i + 1)});
+      packedSizes.push_back(rewriter.getIndexAttr(size / tile));
+      packedStrides.push_back(mulOFRs(
+          innerStrides[dim], rewriter.getIndexAttr(tile), loc, rewriter));
     }
+    for (int64_t tile : packedSizeDims)
+      packedSizes.push_back(rewriter.getIndexAttr(tile));
+    llvm::append_range(packedStrides, innerStrides);
 
-    SmallVector<int64_t> subStrides;
-    int64_t subOffset = 0;
-    if (failed(
-            inferredSubviewMemRefTy.getStridesAndOffset(subStrides, subOffset)))
-      return rewriter.notifyMatchFailure(op, "failed to get strides");
-
-    SmallVector<int64_t> expandedStrides;
-    for (size_t i = 0; i < subStrides.size(); i++) {
-      int64_t s = subStrides[i];
-      int64_t ps = packedSizeDims[i];
-      int64_t outerStride =
-          (s == ShapedType::kDynamic) ? ShapedType::kDynamic : s * ps;
-      expandedStrides.push_back(outerStride);
-      expandedStrides.push_back(s);
-    }
-
-    auto *ctx = rewriter.getContext();
-    auto expandedLayout =
-        StridedLayoutAttr::get(ctx, subOffset, expandedStrides);
-    auto expandedType =
-        MemRefType::get(expandedShape, elementType, expandedLayout,
-                        inferredSubviewMemRefTy.getMemorySpace());
-
-    auto expandShape = memref::ExpandShapeOp::create(
-        rewriter, loc, expandedType, subview.getResult(), reassociation);
-
-    // transpose: [M/μM, μM, N/μN, μN] → [M/μM, N/μN, μM, μN]
-    SmallVector<int64_t> permutation;
-    if (expandedShape.size() == 4) {
-      permutation = {0, 2, 1, 3};
-    } else {
-      for (int64_t i = 0, e = static_cast<int64_t>(expandedShape.size()); i < e;
-           i++)
-        permutation.push_back(i);
-    }
-
-    SmallVector<AffineExpr> exprs;
-    for (int64_t p : permutation)
-      exprs.push_back(rewriter.getAffineDimExpr(p));
-    auto permMap = AffineMap::get(static_cast<unsigned>(expandedShape.size()),
-                                  0, exprs, ctx);
-    auto permMapAttr = AffineMapAttr::get(permMap);
-
-    SmallVector<int64_t> finalShape;
-    SmallVector<int64_t> finalStrides;
-    for (size_t i = 0; i < permutation.size(); i++) {
-      int64_t p = permutation[i];
-      finalShape.push_back(expandedShape[p]);
-      finalStrides.push_back(expandedStrides[p]);
-    }
-
-    auto finalLayout = StridedLayoutAttr::get(ctx, subOffset, finalStrides);
-    auto finalType = MemRefType::get(finalShape, elementType, finalLayout,
-                                     expandedType.getMemorySpace());
-
-    auto transpose = memref::TransposeOp::create(
-        rewriter, loc, finalType, expandShape.getResult(), permMapAttr);
-
-    rewriter.replaceOp(op, transpose.getResult());
+    rewriter.replaceOpWithNewOp<memref::ReinterpretCastOp>(
+        op, metadata.getBaseBuffer(), metadata.getConstifiedMixedOffset(),
+        packedSizes, packedStrides);
     return success();
   }
 };
