@@ -22,6 +22,7 @@ add_triton_library(TritonToLinalgExperimental
   MLIRIR
   MLIRArithDialect
   MLIRDialectUtils
+  MLIRLinalgTransforms
   MLIRMathDialect
   MLIRPass
   MLIRTensorDialect
