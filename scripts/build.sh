@@ -55,7 +55,7 @@ pushd triton
 git reset
 git checkout .
 git clean -fd
-ls ${CUR_DIR}/patch/*.patch | xargs -n1 git apply
+git apply "${CUR_DIR}/patch/triton.patch" || exit 1
 
 export SPINE_MLIR_INSTALL_DIR=${SPINE_MLIR_INSTALL_DIR}
 export SPINE_TRITON_VERSION_NUMBER=${VERSION_NUMBER}

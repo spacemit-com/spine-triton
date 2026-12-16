@@ -8,6 +8,8 @@
 #include "triton-shared/Analysis/UseAnalysis.h"
 #include "triton-shared/Conversion/TritonToLinalg/TritonToLinalg.h"
 #include "triton-shared/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
+#include "triton-shared/Dialect/XSMT/IR/XSMTDialect.h"
+#include "triton-shared/Dialect/XSMTAsync/IR/XSMTAsyncDialect.h"
 #include "triton-shared/Utils/MemorySpaceUtils.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -105,7 +107,8 @@ public:
         .insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
                 linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
                 tensor::TensorDialect, bufferization::BufferizationDialect,
-                memref::MemRefDialect, ttx::TritonTilingExtDialect>();
+                memref::MemRefDialect, ttx::TritonTilingExtDialect,
+                xsmt::XSMTDialect, xsmt_async::XSMTAsyncDialect>();
   }
 
   void runOnOperation() override {

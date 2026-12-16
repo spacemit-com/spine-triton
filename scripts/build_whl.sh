@@ -57,7 +57,7 @@ git clean -fd
 # unrelated build in the same runner workspace (e.g. an x86 build) would be
 # packaged into the wheel.
 rm -rf build dist
-ls ${CUR_DIR}/patch/*.patch | xargs -n1 git apply
+git apply "${CUR_DIR}/patch/triton.patch"
 
 export SPINE_MLIR_INSTALL_DIR=${SPINE_MLIR_INSTALL_DIR}
 export SPINE_RUNTIME_INSTALL_DIR=${SPINE_RUNTIME_INSTALL_DIR}
@@ -116,6 +116,7 @@ export TRITON_APPEND_CMAKE_ARGS="-DLLVM_LIBRARY_DIR=${LLVM_INSTALL_DIR}/lib \
 ${EXTRA_CMAKE_ARGS}"
 export CC=${RISCV_ROOT_PATH}/bin/riscv64-unknown-linux-gnu-gcc
 export CXX=${RISCV_ROOT_PATH}/bin/riscv64-unknown-linux-gnu-g++
+export QEMU_LD_PREFIX=${QEMU_LD_PREFIX:-${RISCV_ROOT_PATH}/sysroot}
 TRITON_BUILD_PROTON=false TRITON_BUILD_WITH_CLANG_LLD=false TRITON_BUILD_UT=false TRITON_OFFLINE_BUILD=true \
 TRITON_BUILD_WITH_CCACHE=false TRITON_IN_TREE_BACKENDS= LLVM_ROOT_DIR=${LLVM_INSTALL_DIR} LLVM_SYSPATH=${LLVM_INSTALL_DIR} MAX_JOBS=${MAX_JOBS} \
 python3 setup.py bdist_wheel --plat=linux-${2}

@@ -111,11 +111,11 @@ build-spine-mlir:
       cp "${LLVM_INSTALL_PATH}/bin/llc" build/release/bin/llc
       cp "${LLVM_INSTALL_PATH}/bin/mlir-translate" build/release/bin/mlir-translate
       cp "${LLVM_INSTALL_PATH}/bin/opt" build/release/bin/opt
-  artifacts:
-    name: spine-mlir-x86-$CI_COMMIT_SHORT_SHA
-    paths:
-      - third_party/spine-mlir/build/release/
-    expire_in: 7 days
+      DEST="${SHARE_INSTALL_DIR}/spine-mlir-${CI_JOB_ID}"
+      mkdir -p "$DEST"
+      cp -a build/release/. "$DEST/"
+      ln -s "$(basename "$DEST")" "${SHARE_INSTALL_DIR}/.spine-mlir-${CI_JOB_ID}"
+      mv -Tf "${SHARE_INSTALL_DIR}/.spine-mlir-${CI_JOB_ID}" "${SHARE_INSTALL_DIR}/spine-mlir"
 
 
 build-rpc-runtime:
@@ -156,17 +156,12 @@ build-rpc-runtime:
       echo "spine-runtime installed:"
       ls -la build/riscv64/Release/installed/lib build/riscv64/Release/installed/include
 
-      cd "${CI_PROJECT_DIR}"
-      rm -rf ci-artifacts && mkdir -p ci-artifacts
-      cp -a third_party/spine-triton-rpc-runtime/build/riscv64 ci-artifacts/rpc-server-riscv64
-      cp -a third_party/spine-runtime/build/riscv64/Release/installed ci-artifacts/spine-runtime-install
-      echo "staged artifacts:"
-      ls -la ci-artifacts/spine-runtime-install/lib ci-artifacts/spine-runtime-install/include
-  artifacts:
-    name: rpc-runtime-riscv64-$CI_COMMIT_SHORT_SHA
-    paths:
-      - ci-artifacts/
-    expire_in: 7 days
+      DEST="${SHARE_INSTALL_DIR}/rpc-runtime-${CI_JOB_ID}"
+      mkdir -p "$DEST"
+      cp -a "${CI_PROJECT_DIR}/third_party/spine-triton-rpc-runtime/build/riscv64" "$DEST/rpc-server-riscv64"
+      cp -a build/riscv64/Release/installed "$DEST/spine-runtime-install"
+      ln -s "$(basename "$DEST")" "${SHARE_INSTALL_DIR}/.rpc-runtime-${CI_JOB_ID}"
+      mv -Tf "${SHARE_INSTALL_DIR}/.rpc-runtime-${CI_JOB_ID}" "${SHARE_INSTALL_DIR}/rpc-runtime"
 
 
 build-x86:
@@ -176,9 +171,9 @@ build-x86:
     - job: lint
       optional: true
     - job: build-spine-mlir
-      artifacts: true
+      artifacts: false
     - job: build-rpc-runtime
-      artifacts: true
+      artifacts: false
   rules:
     - if: $CI_PIPELINE_SOURCE == "web" && $BUILD_COMMIT
       when: never
@@ -190,7 +185,7 @@ build-x86:
     - 92_13_host
   variables:
     GIT_SUBMODULE_STRATEGY: none
-    MAX_JOBS: "16"
+    MAX_JOBS: "40"
     TRITON_PARALLEL_LINK_JOBS: "2"
   before_script:
     - git submodule update --init --recursive triton
@@ -202,21 +197,20 @@ build-x86:
       export PATH="$HOME/.local/bin:$PATH"
 
       LLVM_COMMIT_ID="$(tr -d '[:space:]' < LLVM_VERSION)"
-      LLVM_DIR=${LLVM_PREBUILD_DIR}/llvm-${LLVM_COMMIT_ID}-20260529-release-x86
+      LLVM_DIR=${LLVM_PREBUILD_DIR}/llvm-${LLVM_COMMIT_ID}-release-x86
       echo "LLVM_DIR: $LLVM_DIR"
 
-      # The build LLVM (675f09ac) ships no MLIR Python bindings; pass the
-      # era-matched f6ded0be bindings package (top level contains mlir/) as
+      # Pass the MLIR bindings package (top level contains mlir/) as
       # arg 4 so the build script can vendor them into backend/mlir_core.
       # At runtime no PYTHONPATH is needed (vendored copy is resolved by
       # _mlir_loader.py).
-      MLIR_BINDINGS_PKG=${LLVM_PREBUILD_DIR}/llvm-f6ded0be897e2878612dd903f7e8bb85448269e5-20261009-release-x86-python312
+      MLIR_BINDINGS_PKG=${LLVM_PREBUILD_DIR}/llvm-${LLVM_COMMIT_ID}-release-x86-python312
       if [ ! -d "$MLIR_BINDINGS_PKG/mlir" ]; then
         echo "ERROR: MLIR python bindings not found in $MLIR_BINDINGS_PKG"
         exit 1
       fi
 
-      SPEIR_DIR="${CI_PROJECT_DIR}/third_party/spine-mlir/build/release"
+      SPEIR_DIR="${SHARE_INSTALL_DIR}/spine-mlir"
       if [ ! -d "$SPEIR_DIR" ]; then
         echo "ERROR: spine-mlir artifact not found at ${SPEIR_DIR}"
         exit 1
@@ -224,7 +218,7 @@ build-x86:
       echo "SPEIR_DIR: $SPEIR_DIR"
       chmod -R a+x $SPEIR_DIR/bin/* || true
 
-      SPINE_RUNTIME_DIR="${CI_PROJECT_DIR}/ci-artifacts/spine-runtime-install"
+      SPINE_RUNTIME_DIR="${SHARE_INSTALL_DIR}/rpc-runtime/spine-runtime-install"
       if [ ! -f "$SPINE_RUNTIME_DIR/include/spert.hpp" ]; then
         echo "ERROR: spine-runtime install not found at ${SPINE_RUNTIME_DIR}"
         exit 1
@@ -246,11 +240,6 @@ build-x86:
         echo "X86 build failed, build-x86_64 directory not found"
         exit 1
       fi
-  artifacts:
-    name: spine-triton-x86-$CI_COMMIT_SHORT_SHA
-    paths:
-      - build-x86_64/
-    expire_in: 7 days
 
 
 build-riscv64-whl:
@@ -346,12 +335,14 @@ build-riscv64-whl:
         printf '%s\n' "$dest"
       }
 
-      LLVM_DIR=$(fetch_asset llvm-cross "$LLVM_URL" "$LLVM_MD5" bin)
+      LLVM_COMMIT_ID="$(tr -d '[:space:]' < LLVM_VERSION)"
+      LLVM_DIR=${LLVM_PREBUILD_DIR}/llvm-${LLVM_COMMIT_ID}-release-cross
+      export QEMU_LD_PREFIX="$RISCV_ROOT_PATH/sysroot"
       SPEIR_DIR=$(fetch_asset speir-riscv64 "$SPEIR_URL" "$SPEIR_MD5" bin)
       SPINE_RUNTIME_DIR=$(fetch_asset spine-runtime-riscv64 "$SPINE_RUNTIME_URL" "$SPINE_RUNTIME_MD5" include)
 
       PY_FULL="3.${PYTHON_VERSION#3}"
-      MLIR_BINDINGS_DIR=${LLVM_PREBUILD_DIR}/llvm-f6ded0be897e2878612dd903f7e8bb85448269e5-20261009-release-riscv64-python${PYTHON_VERSION}
+      MLIR_BINDINGS_DIR=${LLVM_PREBUILD_DIR}/llvm-${LLVM_COMMIT_ID}-release-riscv64-python${PYTHON_VERSION}
       PY_RISCV_ROOT=${CI_NODE_COMPILER_ENV_DIR}/py-riscv64-${PYTHON_VERSION}
       test -d "${MLIR_BINDINGS_DIR}/mlir"
       test -d "${PY_RISCV_ROOT}/include/python${PY_FULL}"
@@ -434,7 +425,7 @@ test-spine-triton-integration:
     - job: build-x86
       artifacts: false
     - job: build-rpc-runtime
-      artifacts: true
+      artifacts: false
   tags:
     - 92_13_host
   variables:
@@ -447,17 +438,14 @@ test-spine-triton-integration:
     - |
       set -e
 
-      ST_BASE=${CI_PROJECT_BUILD_DIR}
-      ST_DIR=$(for d in $(ls -d ${ST_BASE}/[0-9]* 2>/dev/null | sort -t/ -k8 -n -r); do
-                 [ -d "$d/build-x86_64" ] && echo "$d" && break
-               done)
-      if [ -z "$ST_DIR" ]; then
-        echo "ERROR: no spine-triton build (with build-x86_64/) found in ${ST_BASE}"
+      ST_DIR="${SHARE_INSTALL_DIR}"
+      if [ ! -d "$ST_DIR/build-x86_64" ]; then
+        echo "ERROR: spine-triton build not found at $ST_DIR/build-x86_64"
         exit 1
       fi
       echo "spine-triton build dir: $ST_DIR"
 
-      RPC_DIR="${CI_PROJECT_DIR}/ci-artifacts/rpc-server-riscv64"
+      RPC_DIR="${SHARE_INSTALL_DIR}/rpc-runtime/rpc-server-riscv64"
       if [ ! -f "$RPC_DIR/spine-rpc-server" ]; then
         echo "ERROR: spine-rpc-server not found at ${RPC_DIR}/spine-rpc-server"
         exit 1

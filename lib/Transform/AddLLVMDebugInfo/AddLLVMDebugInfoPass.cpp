@@ -101,14 +101,16 @@ public:
       LLVM::DISubprogramFlags subprogramFlags = setSubprogramFlags(funcOp);
 
       // retained nodes
-      llvm::ArrayRef<LLVM::DINodeAttr> importedModules;
+      llvm::ArrayRef<Attribute> importedModules;
 
       // annotations
       llvm::ArrayRef<LLVM::DINodeAttr> annotations;
 
       // initialize DI attribute for function
       LLVM::DISubprogramAttr spAttr = LLVM::DISubprogramAttr::get(
-          context, DistinctAttr::create(UnitAttr::get(context)), cuAttr,
+          context, DistinctAttr::create(UnitAttr::get(context)),
+          /*isRecSelf=*/false, DistinctAttr::create(UnitAttr::get(context)),
+          cuAttr,
           fileAttr, // scope
           funcOp.getSymNameAttr(),
           funcOp.getSymNameAttr(), // linkage name

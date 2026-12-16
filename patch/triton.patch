@@ -161,11 +161,11 @@ index d5f966410..abac23911 100644
 
  #endif
 diff --git a/lib/Analysis/Alias.cpp b/lib/Analysis/Alias.cpp
-index 1a997b223..037feef82 100644
+index 1a997b2234..d4998ec20e 100644
 --- a/lib/Analysis/Alias.cpp
 +++ b/lib/Analysis/Alias.cpp
-@@ -60,12 +60,13 @@ LogicalResult SharedMemoryAliasAnalysis::visitOperation(
-
+@@ -60,22 +60,24 @@ LogicalResult SharedMemoryAliasAnalysis::visitOperation(
+ 
  void SharedMemoryAliasAnalysis::visitNonControlFlowArguments(
      Operation *op, const RegionSuccessor &successor,
 -    ArrayRef<dataflow::Lattice<AliasInfo> *> argLattices, unsigned firstIndex) {
@@ -181,10 +181,13 @@ index 1a997b223..037feef82 100644
 +    setAllToEntryStates(nonSuccessorInputLattices);
      return;
    }
-
-@@ -75,7 +76,8 @@ void SharedMemoryAliasAnalysis::visitNonControlFlowArguments(
+ 
+   // Propagate aliases from the parent operation's operands to the block
+   // arguments.
+-  assert(!successor.isParent());
++  assert(!successor.isOperation());
    ProgramPoint *point = getProgramPointAfter(wsOp);
-
+ 
    for (auto [capture, argLattice] :
 -       llvm::zip(wsOp.getParentOp().getExplicitCaptures(), argLattices)) {
 +       llvm::zip(wsOp.getParentOp().getExplicitCaptures(),
@@ -193,18 +196,22 @@ index 1a997b223..037feef82 100644
          argLattice,
          argLattice->join(getLatticeElementFor(point, capture)->getValue()));
 diff --git a/lib/Analysis/AxisInfo.cpp b/lib/Analysis/AxisInfo.cpp
-index d3a2667bd..121e7eec3 100644
+index d3a2667bdc..30fce85748 100644
 --- a/lib/Analysis/AxisInfo.cpp
 +++ b/lib/Analysis/AxisInfo.cpp
-@@ -146,16 +146,18 @@ private:
-
-   void visitNonControlFlowArguments(
-       Operation *op, const RegionSuccessor &successor,
+@@ -144,18 +144,20 @@ private:
+                      AxisInfo::getPessimisticValueState(lattice->getAnchor())));
+   }
+ 
+-  void visitNonControlFlowArguments(
+-      Operation *op, const RegionSuccessor &successor,
 -      ArrayRef<dataflow::Lattice<AxisInfo> *> argLattices,
 -      unsigned firstIndex) override {
-+      ValueRange nonSuccessorInputs,
-+      ArrayRef<dataflow::Lattice<AxisInfo> *> nonSuccessorInputLattices)
-+      override {
++  void visitNonControlFlowArguments(Operation *op,
++                                    const RegionSuccessor &successor,
++                                    ValueRange nonSuccessorInputs,
++                                    ArrayRef<dataflow::Lattice<AxisInfo> *>
++                                        nonSuccessorInputLattices) override {
      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
 -      visitForOpInductionVar(forOp, argLattices);
 +      visitForOpInductionVar(forOp, nonSuccessorInputLattices);
@@ -221,13 +228,22 @@ index d3a2667bd..121e7eec3 100644
 +      setAllToEntryStates(nonSuccessorInputLattices);
      }
    }
-
+ 
+@@ -1126,7 +1128,7 @@ void AxisInfoAnalysis::visitForOpInductionVar(
+ void AxisInfoAnalysis::visitWarpSpecializeExplicitCaptures(
+     gpu::WarpSpecializePartitionsOp ws, const RegionSuccessor &successor,
+     ArrayRef<dataflow::Lattice<AxisInfo> *> argLattices) {
+-  assert(!successor.isParent());
++  assert(!successor.isOperation());
+   ProgramPoint *point = getProgramPointAfter(ws);
+ 
+   for (auto [capture, argLattice] :
 diff --git a/lib/Analysis/BufferRegion.cpp b/lib/Analysis/BufferRegion.cpp
-index 86c4d8b32..ab0963b4d 100644
+index 86c4d8b32e..ea30fca5b9 100644
 --- a/lib/Analysis/BufferRegion.cpp
 +++ b/lib/Analysis/BufferRegion.cpp
-@@ -298,13 +298,13 @@ LogicalResult BufferRegionAnalysis::visitOperation(
-
+@@ -298,23 +298,24 @@ LogicalResult BufferRegionAnalysis::visitOperation(
+ 
  void BufferRegionAnalysis::visitNonControlFlowArguments(
      Operation *op, const RegionSuccessor &successor,
 -    llvm::ArrayRef<dataflow::Lattice<RegionInfo> *> argLattices,
@@ -244,10 +260,13 @@ index 86c4d8b32..ab0963b4d 100644
 +    setAllToEntryStates(nonSuccessorInputLattices);
      return;
    }
-
-@@ -314,7 +314,8 @@ void BufferRegionAnalysis::visitNonControlFlowArguments(
+ 
+   // Propagate aliases from the parent operation's operands to the block
+   // arguments.
+-  assert(!successor.isParent());
++  assert(!successor.isOperation());
    ProgramPoint *point = getProgramPointAfter(wsOp);
-
+ 
    for (auto [capture, argLattice] :
 -       llvm::zip(wsOp.getParentOp().getExplicitCaptures(), argLattices)) {
 +       llvm::zip(wsOp.getParentOp().getExplicitCaptures(),
@@ -256,7 +275,7 @@ index 86c4d8b32..ab0963b4d 100644
          argLattice,
          argLattice->join(getLatticeElementFor(point, capture)->getValue()));
 diff --git a/lib/Dialect/TritonGPU/IR/Ops.cpp b/lib/Dialect/TritonGPU/IR/Ops.cpp
-index 8ee4742a7..b5d12f7b4 100644
+index 8ee4742a7a..c4f5b3110e 100644
 --- a/lib/Dialect/TritonGPU/IR/Ops.cpp
 +++ b/lib/Dialect/TritonGPU/IR/Ops.cpp
 @@ -955,7 +955,7 @@ void WarpSpecializeOp::getSuccessorRegions(
@@ -264,9 +283,9 @@ index 8ee4742a7..b5d12f7b4 100644
    if (src.getTerminatorPredecessorOrNull()->getParentRegion() ==
        &getDefaultRegion())
 -    successors.push_back(RegionSuccessor(getOperation(), getResults()));
-+    successors.push_back(RegionSuccessor::parent());
++    successors.emplace_back(getOperation());
  }
-
+ 
  void WarpSpecializePartitionsOp::getSuccessorRegions(
 diff --git a/lib/Dialect/TritonGPU/Transforms/WarpSpecialization/OptimizePartitionWarps.cpp b/lib/Dialect/TritonGPU/Transforms/WarpSpecialization/OptimizePartitionWarps.cpp
 index 0941d363c..0af7f2993 100644
@@ -382,10 +401,18 @@ index 499dd9e8a..9c863e6fa 100644
 +} // namespace ir
 \ No newline at end of file
 diff --git a/python/src/llvm.cc b/python/src/llvm.cc
-index e9180728b..ddfac27e6 100644
+index e9180728b9..061942f4c0 100644
 --- a/python/src/llvm.cc
 +++ b/python/src/llvm.cc
-@@ -17,7 +17,12 @@
+@@ -6,6 +6,7 @@
+ #include "llvm/CodeGen/MIRParser/MIRParser.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/Config/llvm-config.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/LegacyPassManager.h"
+ #include "llvm/IR/Module.h"
+@@ -17,7 +18,12 @@
  #include "llvm/Pass.h"
  #include "llvm/Passes/OptimizationLevel.h"
  #include "llvm/Passes/PassBuilder.h"
@@ -398,17 +425,29 @@ index e9180728b..ddfac27e6 100644
  #include "llvm/Passes/StandardInstrumentations.h"
  #include "llvm/Support/CodeGen.h"
  #include "llvm/Support/Signals.h"
-@@ -57,7 +62,6 @@ createTargetMachine(llvm::Module *module, std::string proc,
+@@ -57,8 +63,6 @@ createTargetMachine(llvm::Module *module, std::string proc,
    bool disableLLVMOpt = mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
    if (enable_fp_fusion)
      opt.AllowFPOpFusion = llvm::FPOpFusion::Fast;
 -  opt.NoInfsFPMath = false;
-   opt.NoNaNsFPMath = true;
+-  opt.NoNaNsFPMath = true;
    opt.TrapUnreachable = true;
    opt.MCOptions.AsmVerbose = true;
+   opt.MCOptions.PreserveAsmComments = true;
+@@ -479,8 +483,8 @@ void init_triton_llvm(py::module &&m) {
+   m.attr("OPTIMIZE_O1") = llvm::OptimizationLevel::O1;
+   m.attr("OPTIMIZE_O2") = llvm::OptimizationLevel::O2;
+   m.attr("OPTIMIZE_O3") = llvm::OptimizationLevel::O3;
+-  m.attr("OPTIMIZE_Os") = llvm::OptimizationLevel::Os;
+-  m.attr("OPTIMIZE_Oz") = llvm::OptimizationLevel::Oz;
++  m.attr("OPTIMIZE_Os") = llvm::OptimizationLevel::O1;
++  m.attr("OPTIMIZE_Oz") = llvm::OptimizationLevel::O1;
+ 
+   m.def(
+       "to_module",
 @@ -596,6 +600,7 @@ void init_triton_llvm(py::module &&m) {
                         std::nullopt, instrCbPtr);
-
+ 
          if (!pluginFile.empty()) {
 +#if TRITON_HAS_LLVM_PASS_PLUGIN
            // TODO: Add some logging here that we inserted a pass into the LLVM
@@ -423,7 +462,7 @@ index e9180728b..ddfac27e6 100644
 +              "LLVM pass plugins are not supported by this LLVM build");
 +#endif
          }
-
+ 
          pb.registerModuleAnalyses(mam);
 diff --git a/python/triton/compiler/code_generator.py b/python/triton/compiler/code_generator.py
 index 3ffb90457..990a489c6 100644
@@ -562,7 +601,7 @@ index def96711a..e4cf4fec6 100644
              raise ValueError(f"unsupported padding option {padding_option}")
          return self.create_masked_load(ptrs, masks, other, cache_modifier, eviction_policy, is_volatile)
 diff --git a/setup.py b/setup.py
-index fccb4ef17..a5856b736 100644
+index fccb4ef17e..8de2fe23da 100644
 --- a/setup.py
 +++ b/setup.py
 @@ -60,6 +60,8 @@ class Backend:
@@ -571,13 +610,13 @@ index fccb4ef17..a5856b736 100644
      is_external: bool
 +    bin_dir: Optional[str]
 +    lib_dir: Optional[str]
-
-
+ 
+ 
  class BackendInstaller:
 @@ -94,13 +96,55 @@ class BackendInstaller:
          if not os.path.exists(tools_dir):
              tools_dir = None
-
+ 
 +        bin_dir = os.path.join(backend_src_dir, "backend", "bin")
 +        if not os.path.exists(bin_dir):
 +            bin_dir = None
@@ -622,25 +661,25 @@ index fccb4ef17..a5856b736 100644
 +
          for file in ["compiler.py", "driver.py"]:
              assert os.path.exists(os.path.join(backend_path, file)), f"${file} does not exist in ${backend_path}"
-
+ 
          install_dir = os.path.join(os.path.dirname(__file__), "python", "triton", "backends", backend_name)
-
+ 
          return Backend(name=backend_name, src_dir=backend_src_dir, backend_dir=backend_path, language_dir=language_dir,
 -                       tools_dir=tools_dir, install_dir=install_dir, is_external=is_external)
 +                       tools_dir=tools_dir, install_dir=install_dir, is_external=is_external, bin_dir=bin_dir, lib_dir=lib_dir)
-
+ 
      # Copy all in-tree backends under triton/third_party.
      @staticmethod
-@@ -381,7 +426,7 @@ class CMakeBuildPy(build_py):
-
+@@ -381,7 +425,7 @@ class CMakeBuildPy(build_py):
+ 
      def run(self) -> None:
          self.run_command('build_ext')
 -        return super().run()
 +        super().run()
-
-
+ 
+ 
  class CMakeExtension(Extension):
-@@ -446,7 +491,8 @@ class CMakeBuild(build_ext):
+@@ -446,7 +490,8 @@ class CMakeBuild(build_ext):
          lit_dir = shutil.which('lit')
          ninja_dir = shutil.which('ninja')
          # lit is used by the test suite
@@ -650,9 +689,20 @@ index fccb4ef17..a5856b736 100644
          thirdparty_cmake_args += self.get_pybind11_cmake_args()
          extdir = os.path.abspath(os.path.dirname(self.get_ext_fullpath(ext.path)))
          wheeldir = os.path.dirname(extdir)
-@@ -535,10 +581,22 @@ class CMakeBuild(build_ext):
+@@ -534,11 +579,33 @@ class CMakeBuild(build_ext):
+         cmake_dir = get_cmake_dir()
          subprocess.check_call(["cmake", self.base_dir] + cmake_args, cwd=cmake_dir, env=env)
          update_symlink(Path(self.base_dir) / "compile_commands.json", cmake_dir / "compile_commands.json")
++        # Generate TableGen headers before compiling. Some Triton targets
++        # consume generated headers from other dialects without a dependency.
++        ninja_targets = subprocess.check_output([ninja_dir, "-t", "targets", "all"], cwd=cmake_dir, text=True)
++        tablegen_outputs = []
++        for line in ninja_targets.splitlines():
++            target, _, rule = line.rpartition(": ")
++            if rule == "CUSTOM_COMMAND" and target.endswith(".inc") and not os.path.isabs(target):
++                tablegen_outputs.append(target)
++        if tablegen_outputs:
++            subprocess.check_call(["cmake", "--build", "."] + build_args + ["--target", *tablegen_outputs], cwd=cmake_dir)
          subprocess.check_call(["cmake", "--build", "."] + build_args, cwd=cmake_dir)
 -        subprocess.check_call(["cmake", "--build", ".", "--target", "mlir-doc"], cwd=cmake_dir)
 +        # Some LLVM/MLIR versions require extra dialect flags for -gen-op-doc.
@@ -667,17 +717,17 @@ index fccb4ef17..a5856b736 100644
 +                    os.path.join(backend.bin_dir, "spine-triton-opt")
 +                )
 +
-
-
+ 
+ 
  def download_and_copy_dependencies():
 +    return
      nvidia_version_path = os.path.join(get_base_dir(), "cmake", "nvidia-toolchain-version.json")
      with open(nvidia_version_path, "r") as nvidia_version_file:
          # parse this json file to get the version of the nvidia toolchain
-@@ -672,6 +730,12 @@ def get_packages():
+@@ -672,6 +739,12 @@ def get_packages():
              for x in os.listdir(backend.tools_dir):
                  yield f"triton.tools.extra.{x}"
-
+ 
 +        if backend.bin_dir:
 +            yield f"triton.backends.{backend.name}.bin"
 +
@@ -686,17 +736,17 @@ index fccb4ef17..a5856b736 100644
 +
      if check_env_flag("TRITON_BUILD_PROTON", "ON"):  # Default ON
          yield "triton.profiler"
-
-@@ -808,7 +872,7 @@ def get_triton_version_suffix():
-
-
+ 
+@@ -808,7 +881,7 @@ def get_triton_version_suffix():
+ 
+ 
  # keep it separate for easy substitution
 -TRITON_VERSION = "3.6.0" + get_triton_version_suffix()
 +TRITON_VERSION = "3.6.0" + "+" + os.environ.get("SPINE_TRITON_VERSION_NUMBER", "")
-
+ 
  # Dynamically define supported Python versions and classifiers
  MIN_PYTHON = (3, 10)
-@@ -832,7 +896,7 @@ setup(
+@@ -832,7 +905,7 @@ setup(
      author="Philippe Tillet",
      author_email="phil@openai.com",
      description="A language and compiler for custom Deep Learning operations",
@@ -749,11 +799,11 @@ index 65d8be745..a8ebb676b 100644
 
  #endif
 diff --git a/third_party/amd/lib/Analysis/RangeAnalysis.cpp b/third_party/amd/lib/Analysis/RangeAnalysis.cpp
-index b1057774c..21b97b65d 100644
+index b1057774cb..850d371674 100644
 --- a/third_party/amd/lib/Analysis/RangeAnalysis.cpp
 +++ b/third_party/amd/lib/Analysis/RangeAnalysis.cpp
 @@ -711,25 +711,31 @@ void TritonIntegerRangeAnalysis::visitRegionSuccessors(
-
+ 
      unsigned firstIndex = 0;
      if (inputs.size() != lattices.size()) {
 +      auto nonSuccessorInputLattices =
@@ -762,23 +812,23 @@ index b1057774c..21b97b65d 100644
          if (!inputs.empty()) {
            firstIndex = cast<OpResult>(inputs.front()).getResultNumber();
 +          nonSuccessorInputLattices = ArrayRef(lattices)
-+                                         .drop_front(firstIndex)
-+                                         .take_front(inputs.size());
++                                          .drop_front(firstIndex)
++                                          .take_front(inputs.size());
          }
          visitNonControlFlowArguments(
 -            branch,
 -            RegionSuccessor(
 -                branch, branch->getResults().slice(firstIndex, inputs.size())),
 -            lattices, firstIndex);
-+            branch, RegionSuccessor::parent(),
++            branch, RegionSuccessor(branch.getOperation()),
 +            branch->getResults().slice(firstIndex, inputs.size()),
 +            nonSuccessorInputLattices);
        } else {
          if (!inputs.empty()) {
            firstIndex = cast<BlockArgument>(inputs.front()).getArgNumber();
 +          nonSuccessorInputLattices = ArrayRef(lattices)
-+                                         .drop_front(firstIndex)
-+                                         .take_front(inputs.size());
++                                          .drop_front(firstIndex)
++                                          .take_front(inputs.size());
          }
          Region *region = point->getBlock()->getParent();
          visitNonControlFlowArguments(
@@ -791,7 +841,7 @@ index b1057774c..21b97b65d 100644
 +            nonSuccessorInputLattices);
        }
      }
-
+ 
 diff --git a/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/TaskIdPropagation.cpp b/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/TaskIdPropagation.cpp
 index 0586eabc5..334603ebb 100644
 --- a/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/TaskIdPropagation.cpp
@@ -1319,3 +1369,586 @@ index d6f8dd26f..16c4f67a9 100644
  from ..runtime.driver import driver
  from ..tools.disasm import get_sass
  from pathlib import Path
+diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
+index e552953a90..d310d78acc 100644
+--- a/bin/RegisterTritonDialects.h
++++ b/bin/RegisterTritonDialects.h
+@@ -92,7 +92,6 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+   mlir::triton::registerAllocateSharedMemoryNvPass();
+   mlir::registerLLVMDIScope();
+   mlir::LLVM::registerInlinerInterface(registry);
+-  mlir::NVVM::registerInlinerInterface(registry);
+   mlir::registerLLVMDILocalVariable();
+ 
+   // TritonAMDGPUToLLVM passes
+diff --git a/include/triton/Dialect/Triton/IR/Dialect.h b/include/triton/Dialect/Triton/IR/Dialect.h
+index 59a8d020d4..8497e4c0fc 100644
+--- a/include/triton/Dialect/Triton/IR/Dialect.h
++++ b/include/triton/Dialect/Triton/IR/Dialect.h
+@@ -25,7 +25,7 @@ namespace mlir {
+ namespace triton {
+ 
+ struct GlobalMemory : public SideEffects::Resource::Base<GlobalMemory> {
+-  StringRef getName() final { return "<GlobalMemory>"; }
++  StringRef getName() const final { return "<GlobalMemory>"; }
+ };
+ 
+ class DialectInferLayoutInterface
+diff --git a/include/triton/Dialect/TritonGPU/IR/Dialect.h b/include/triton/Dialect/TritonGPU/IR/Dialect.h
+index 47f7dd0ebf..7376eecbba 100644
+--- a/include/triton/Dialect/TritonGPU/IR/Dialect.h
++++ b/include/triton/Dialect/TritonGPU/IR/Dialect.h
+@@ -96,7 +96,7 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
+ 
+ namespace mlir::triton::gpu {
+ struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
+-  StringRef getName() final { return "<SharedMemory>"; }
++  StringRef getName() const final { return "<SharedMemory>"; }
+ };
+ 
+ // Convert a distributed layout to a linear encoding
+diff --git a/include/triton/Dialect/TritonNvidiaGPU/IR/Dialect.h b/include/triton/Dialect/TritonNvidiaGPU/IR/Dialect.h
+index 67dd1c5bcb..1d94e2acee 100644
+--- a/include/triton/Dialect/TritonNvidiaGPU/IR/Dialect.h
++++ b/include/triton/Dialect/TritonNvidiaGPU/IR/Dialect.h
+@@ -64,7 +64,7 @@ inline bool getModuleTwoCTAs(Operation *op) {
+ }
+ 
+ struct TensorMemory : public SideEffects::Resource::Base<TensorMemory> {
+-  StringRef getName() final { return "<TensorMemory>"; }
++  StringRef getName() const final { return "<TensorMemory>"; }
+ };
+ 
+ struct TMemAllocation {
+diff --git a/lib/Analysis/Membar.cpp b/lib/Analysis/Membar.cpp
+index c09bffe969..9f2c6a09e0 100644
+--- a/lib/Analysis/Membar.cpp
++++ b/lib/Analysis/Membar.cpp
+@@ -195,7 +195,7 @@ void MembarOrFenceAnalysis::visitTerminator(
+     SmallVector<RegionSuccessor> regions;
+     br.getSuccessorRegions(RegionBranchPoint::parent(), regions);
+     for (RegionSuccessor &region : regions) {
+-      if (region.isParent()) {
++      if (region.isOperation()) {
+         successors.emplace_back(br->getBlock(), br->getIterator());
+       } else {
+         Block &block = region.getSuccessor()->front();
+@@ -215,7 +215,7 @@ void MembarOrFenceAnalysis::visitTerminator(
+     SmallVector<RegionSuccessor> regions;
+     br.getSuccessorRegions(operands, regions);
+     for (RegionSuccessor &region : regions) {
+-      if (region.isParent()) {
++      if (region.isOperation()) {
+         Operation *parent = br->getParentOp();
+         successors.emplace_back(parent->getBlock(), parent->getIterator());
+       } else {
+diff --git a/lib/Dialect/Triton/IR/Ops.cpp b/lib/Dialect/Triton/IR/Ops.cpp
+index 7be62c7340..9e12fb6789 100644
+--- a/lib/Dialect/Triton/IR/Ops.cpp
++++ b/lib/Dialect/Triton/IR/Ops.cpp
+@@ -263,7 +263,7 @@ TransOp::inferReturnTypes(MLIRContext *context, std::optional<Location> loc,
+ LogicalResult
+ DotOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
+                         ValueRange operands, DictionaryAttr attributes,
+-                        OpaqueProperties properties, RegionRange regions,
++                        PropertyRef properties, RegionRange regions,
+                         SmallVectorImpl<Type> &inferredReturnTypes) {
+   // type is the same as the accumulator
+   auto accTy = cast<RankedTensorType>(operands[2].getType());
+@@ -459,7 +459,7 @@ inferReduceReturnShape(std::optional<Location> loc, RankedTensorType argTy,
+ LogicalResult
+ ReduceOp::inferReturnTypes(MLIRContext *context, std::optional<Location> loc,
+                            ValueRange operands, DictionaryAttr attributes,
+-                           OpaqueProperties properties, RegionRange regions,
++                           PropertyRef properties, RegionRange regions,
+                            SmallVectorImpl<Type> &inferredReturnTypes) {
+   Properties *prop = properties.as<Properties *>();
+   int axis = prop->axis.getInt();
+@@ -602,7 +602,7 @@ void ScanOp::build(OpBuilder &builder, OperationState &state,
+ LogicalResult
+ ScanOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
+                          ValueRange operands, DictionaryAttr attributes,
+-                         OpaqueProperties properties, RegionRange regions,
++                         PropertyRef properties, RegionRange regions,
+                          SmallVectorImpl<Type> &inferredReturnTypes) {
+   for (auto arg : operands)
+     inferredReturnTypes.push_back(arg.getType());
+@@ -701,7 +701,7 @@ LogicalResult UnsplatOp::verify() {
+ 
+ LogicalResult UnsplatOp::inferReturnTypes(
+     MLIRContext *context, std::optional<Location> location, ValueRange operands,
+-    DictionaryAttr attributes, OpaqueProperties properties, RegionRange regions,
++    DictionaryAttr attributes, PropertyRef properties, RegionRange regions,
+     SmallVectorImpl<Type> &inferredReturnTypes) {
+   auto dstTy = cast<RankedTensorType>(operands[0].getType()).getElementType();
+   inferredReturnTypes.push_back(dstTy);
+@@ -711,7 +711,7 @@ LogicalResult UnsplatOp::inferReturnTypes(
+ //-- ExpandDimsOp --
+ LogicalResult ExpandDimsOp::inferReturnTypes(
+     MLIRContext *context, std::optional<Location> loc, ValueRange operands,
+-    DictionaryAttr attributes, OpaqueProperties properties, RegionRange regions,
++    DictionaryAttr attributes, PropertyRef properties, RegionRange regions,
+     SmallVectorImpl<Type> &inferredReturnTypes) {
+   // infer shape
+   auto arg = operands[0];
+@@ -1340,7 +1340,7 @@ LogicalResult GatherOp::verify() {
+ 
+ LogicalResult GatherOp::inferReturnTypes(
+     MLIRContext *context, std::optional<Location> location, ValueRange operands,
+-    DictionaryAttr attributes, OpaqueProperties properties, RegionRange regions,
++    DictionaryAttr attributes, PropertyRef properties, RegionRange regions,
+     SmallVectorImpl<Type> &inferredReturnTypes) {
+   GatherOpAdaptor adaptor(operands, attributes, properties, regions);
+   auto indicesType = cast<RankedTensorType>(adaptor.getIndices().getType());
+diff --git a/lib/Dialect/TritonNvidiaGPU/IR/Ops.cpp b/lib/Dialect/TritonNvidiaGPU/IR/Ops.cpp
+index c51b9efa81..51c69d3f3d 100644
+--- a/lib/Dialect/TritonNvidiaGPU/IR/Ops.cpp
++++ b/lib/Dialect/TritonNvidiaGPU/IR/Ops.cpp
+@@ -44,7 +44,7 @@ namespace nvidia_gpu {
+ // -- WarpGroupDotOp --
+ LogicalResult WarpGroupDotOp::inferReturnTypes(
+     MLIRContext *context, std::optional<Location> location, ValueRange operands,
+-    DictionaryAttr attributes, OpaqueProperties properties, RegionRange regions,
++    DictionaryAttr attributes, PropertyRef properties, RegionRange regions,
+     SmallVectorImpl<Type> &inferredReturnTypes) {
+   // type is the same as the accumulator
+   auto accTy = cast<RankedTensorType>(operands[2].getType());
+@@ -151,7 +151,7 @@ bool WarpGroupDotOp::verifyDims() {
+ // -- WarpGroupDotWaitOp --
+ LogicalResult WarpGroupDotWaitOp::inferReturnTypes(
+     MLIRContext *context, std::optional<Location> location, ValueRange operands,
+-    DictionaryAttr attributes, OpaqueProperties properties, RegionRange regions,
++    DictionaryAttr attributes, PropertyRef properties, RegionRange regions,
+     SmallVectorImpl<Type> &inferredReturnTypes) {
+   for (Value operand : operands)
+     inferredReturnTypes.push_back(operand.getType());
+diff --git a/python/src/gluon_ir.cc b/python/src/gluon_ir.cc
+index 57d59994a5..9f107fd7d8 100644
+--- a/python/src/gluon_ir.cc
++++ b/python/src/gluon_ir.cc
+@@ -914,7 +914,8 @@ void init_gluon_ir(py::module &&m) {
+            })
+       .def("create_warp_pipeline_border",
+            [](GluonOpBuilder &self, const std::string &marker) {
+-             auto border = self.create<ROCDL::SchedBarrier>(0);
++             auto border =
++                 self.create<ROCDL::SchedBarrier>(ROCDL::SchedGroupMask::none);
+              auto ctx = self.getContext();
+              border->setAttr("triton.warp_pipeline.border",
+                              StringAttr::get(ctx, marker));
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp b/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
+index c29319e58d..ff75624cb1 100644
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
+@@ -1096,7 +1096,12 @@ struct AsyncCopyGlobalToLocalOpConversion
+                            targetInfo.getISAFamily())) {
+       auto globalLoadLdsOp = ROCDL::GlobalLoadLDSOp::create(
+           rewriter, loc, srcPtr, shmemAddr, vecBits / 8,
+-          /*offset=*/0, cacheModifiers, nullptr, nullptr, nullptr);
++          /*offset=*/0,
++          ROCDL::Gfx942CachePolicyAttr::get(
++              rewriter.getContext(),
++              static_cast<ROCDL::Gfx942CachePolicy>(cacheModifiers)),
++          /*alias_scopes=*/nullptr, /*noalias_scopes=*/nullptr,
++          /*tbaa=*/nullptr);
+       if (targetInfo.requiresAliasInfoForAsyncOps())
+         AMD::addAsyncCopyAliasScope(globalLoadLdsOp);
+     } else if (targetInfo.getISAFamily() == ISAFamily::GFX1250) {
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/SchedInstructions.cpp b/third_party/amd/lib/TritonAMDGPUToLLVM/SchedInstructions.cpp
+index c20f0fee91..0a40d1b754 100644
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/SchedInstructions.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/SchedInstructions.cpp
+@@ -31,10 +31,8 @@ namespace {
+ // Insert intrinsic that controls the types of instructions that may be
+ // allowed to cross the intrinsic during instruction scheduling.
+ Operation *createSchedBarrier(PatternRewriter &rewriter, Location loc,
+-                              mlir::amdgpu::sched_barrier_opt_enum maskValue) {
+-  IntegerAttr mask =
+-      rewriter.getI32IntegerAttr(static_cast<int32_t>(maskValue));
+-  return ROCDL::SchedBarrier::create(rewriter, loc, mask);
++                              ROCDL::SchedGroupMask maskValue) {
++  return ROCDL::SchedBarrier::create(rewriter, loc, maskValue);
+ }
+ 
+ // Insert an experimental intrinsic for instruction group level parallelism.
+@@ -72,8 +70,7 @@ struct InstructionSchedHintsRewriter
+     Block *block = instructionSchedHint->getBlock();
+     if (limitSchedulingRange) {
+       rewriter.setInsertionPointToStart(block);
+-      createSchedBarrier(rewriter, loc,
+-                         mlir::amdgpu::sched_barrier_opt_enum::none);
++      createSchedBarrier(rewriter, loc, ROCDL::SchedGroupMask::none);
+     }
+ 
+     rewriter.setInsertionPoint(block, std::prev(block->end()));
+@@ -88,8 +85,7 @@ struct InstructionSchedHintsRewriter
+     }
+ 
+     if (limitSchedulingRange)
+-      createSchedBarrier(rewriter, loc,
+-                         mlir::amdgpu::sched_barrier_opt_enum::none);
++      createSchedBarrier(rewriter, loc, ROCDL::SchedGroupMask::none);
+ 
+     rewriter.eraseOp(instructionSchedHint);
+     return success();
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h b/third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h
+index b57cf7760a..e3f4f2e4a5 100644
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h
+@@ -3,7 +3,7 @@
+ 
+ #include "TritonAMDGPUToLLVM/TargetUtils.h"
+ #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
+-#include "llvm/TargetParser/TargetParser.h"
++#include "llvm/TargetParser/AMDGPUTargetParser.h"
+ #include <string>
+ 
+ namespace mlir::triton::AMD {
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/TargetUtils.cpp b/third_party/amd/lib/TritonAMDGPUToLLVM/TargetUtils.cpp
+index b79841ab51..e71c6f4cc9 100644
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/TargetUtils.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/TargetUtils.cpp
+@@ -1,5 +1,5 @@
+ #include "TritonAMDGPUToLLVM/TargetUtils.h"
+-#include "llvm/TargetParser/TargetParser.h"
++#include "llvm/TargetParser/AMDGPUTargetParser.h"
+ 
+ namespace mlir::triton::AMD {
+ 
+diff --git a/third_party/amd/lib/TritonAMDGPUTransforms/BlockPingpong.cpp b/third_party/amd/lib/TritonAMDGPUTransforms/BlockPingpong.cpp
+index b2855462d5..173ccafe50 100644
+--- a/third_party/amd/lib/TritonAMDGPUTransforms/BlockPingpong.cpp
++++ b/third_party/amd/lib/TritonAMDGPUTransforms/BlockPingpong.cpp
+@@ -175,7 +175,8 @@ SmallVector<Operation *> Pingponger::genClusterBarrier(OpBuilder &builder,
+                                                        Location loc) {
+   //  MembarAnalysis can recognize gpu::BarrierOp and skip inserting additional
+   auto barrierOp = gpu::BarrierOp::create(builder, loc);
+-  auto schedBarrierOp = ROCDL::SchedBarrier::create(builder, loc, 0);
++  auto schedBarrierOp =
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none);
+   return {barrierOp, schedBarrierOp};
+ }
+ void Pingponger::appendClusterBarrier(OpBuilder &builder, Location loc) {
+@@ -386,7 +387,8 @@ void Pingponger::transformOnePPClusters(OpBuilder &builder, Location loc) {
+   auto dotLoc = dotOps[0]->getPrevNode();
+   // sched barrier to prevent memory ops from cross but leave other ops to be
+   // scheduled across the barrier.
+-  auto preDotBar = ROCDL::SchedBarrier::create(builder, loc, 1);
++  auto preDotBar = ROCDL::SchedBarrier::create(
++      builder, loc, ROCDL::SchedGroupMask::non_mem_non_sideeffect);
+   updateOpInsertion(dotLoc);
+   appendOp(preDotBar);
+ 
+@@ -394,7 +396,8 @@ void Pingponger::transformOnePPClusters(OpBuilder &builder, Location loc) {
+   updateOpInsertion(lLoadOps[0]);
+   appendOp(ROCDL::SetPrioOp::create(builder, loc, highPriority));
+   moveOpAndPredecessorsUpSameBlock(gLoadOps[0]);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   moveOpAndPredecessorsUpSameBlock(lLoadOps[1]);
+   appendOp(ROCDL::SetPrioOp::create(builder, loc, lowPriority));
+   moveOpAndPredecessorsUpSameBlock(gLoadOps[1]);
+@@ -597,18 +600,22 @@ LogicalResult Pingponger::transformTwoPPClusters(OpBuilder &builder,
+   // cycles, sched.barrier prevents backend from canceling the interleaved order
+   updateOpInsertion(gLoadOps[1]);
+   appendSlicedLoadAB(/*slice=*/0);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendOp(gLoadOps[0]);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendSlicedLoadAB(/*slice=*/1);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendOp(gLoadOps[1]);
+   // The first cluster just fits into the two cluster pingpong and cannot
+   // include wait of the local_load inserted by the gpu.barrier, using s.barrier
+   // instead. backend will schedule the local memory fences later in the dot0
+   // cluster.
+   appendOp(ROCDL::SBarrierOp::create(builder, loc));
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+ 
+   // dot0 (1/2)
+   appendOpWithPrio(builder, dotSliceOps[0], loc);
+@@ -655,9 +662,11 @@ LogicalResult Pingponger::transformTwoClusterWithAsyncAndAll(OpBuilder &builder,
+   for (auto glop : gLoadOps)
+     moveOpAndPredecessorsUpSameBlock(glop);
+ 
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendOp(ROCDL::SBarrierOp::create(builder, loc));
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+ 
+   // all other ops are placed in the second cluster
+   // set unit attr, so it can trigger the second step in the ttg to llvm
+@@ -767,14 +776,19 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
+   // ComputeCluster 1
+   updateOpInsertion(dotOps[0]);
+   prependOp(ROCDL::SBarrierOp::create(builder, loc), false);
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+ 
+   // MemoryCluster 1
+   updateOpInsertion(memoryClusterStartOps[0]);
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+   if (llvm::isa<ttg::AsyncWaitOp>(memoryClusterStartOps[0])) {
+     // Only append a sched barrier because membar adds a barrier after asyncwait
+-    appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++    appendOp(
++        ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   } else {
+     prependOp(gpu::BarrierOp::create(builder, loc), false);
+   }
+@@ -797,7 +811,9 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
+   //
+   // Check note 2 and 3 for details.
+   updateOpInsertion(dotOps[1]);
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+   prependOp(ROCDL::SetPrioOp::create(builder, loc, lowPriority), false);
+   auto dsAttr = builder.getI32IntegerAttr(0);
+   prependOp(tt::amdgpu::MemoryCounterWaitOp::create(
+@@ -805,14 +821,19 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
+                 /* ds= */ dsAttr),
+             false);
+   prependOp(ROCDL::SBarrierOp::create(builder, loc), false);
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+ 
+   // MemoryCluster2
+   updateOpInsertion(memoryClusterStartOps[1]);
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+   if (llvm::isa<ttg::AsyncWaitOp>(memoryClusterStartOps[1])) {
+     // Only append a sched barrier because membar adds a barrier after asyncwait
+-    appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++    appendOp(
++        ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   } else {
+     prependOp(gpu::BarrierOp::create(builder, loc), false);
+   }
+@@ -832,7 +853,9 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
+   // them into the compute cluster. Instead, we insert s_barrier
+   // at the beginning of the loop.
+   updateOpInsertion(lastInsertedOp->getBlock()->getTerminator());
+-  prependOp(ROCDL::SchedBarrier::create(builder, loc, 0), false);
++  prependOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none),
++      false);
+   prependOp(ROCDL::SetPrioOp::create(builder, loc, lowPriority), false);
+   prependOp(tt::amdgpu::MemoryCounterWaitOp::create(
+                 builder, loc, /* load= */ nullptr, /* store= */ nullptr,
+@@ -875,7 +898,8 @@ Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
+ 
+   moveOpAndPredecessorsUpSameBlock(lLoadOps[0]);
+   moveOpAndPredecessorsUpSameBlock(lLoadOps[1]);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+ 
+   appendOp(asyncCopyOps[0]);
+   appendOp(asyncCommitOps[0]);
+@@ -883,25 +907,34 @@ Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
+   // The last point we need to guarantee async_copy has been completed.
+   // w0 : local_load 0 - Dot 0                 - local_load 1
+   // w1 :              - local_load 0 (*wait 1)- Dot 0
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendOp(newAsyncWaitOp);
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+ 
+   // Give hint to backend so it can interleave instructions better.
+   // This tries to interleave 3 SALU instructions per each MFMA
+-  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc, 8, 1, 0));
+-  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc, 4, 3, 0));
+-  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc, 8, 1, 0));
+-  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc, 4, 3, 0));
+-  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc, 8, 1, 0));
++  appendOp(ROCDL::SchedGroupBarrier::create(
++      builder, loc, ROCDL::SchedGroupMask::mfma_wmma, 1, 0));
++  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc,
++                                            ROCDL::SchedGroupMask::salu, 3, 0));
++  appendOp(ROCDL::SchedGroupBarrier::create(
++      builder, loc, ROCDL::SchedGroupMask::mfma_wmma, 1, 0));
++  appendOp(ROCDL::SchedGroupBarrier::create(builder, loc,
++                                            ROCDL::SchedGroupMask::salu, 3, 0));
++  appendOp(ROCDL::SchedGroupBarrier::create(
++      builder, loc, ROCDL::SchedGroupMask::mfma_wmma, 1, 0));
+ 
+   appendOp(asyncCopyOps[1]);
+   appendOp(asyncCommitOps[1]);
+   appendOp(dotOps[0]);
+ 
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+   appendOp(ROCDL::SBarrierOp::create(builder, loc));
+-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
++  appendOp(
++      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none));
+ 
+   return success();
+ }
+diff --git a/third_party/amd/python/triton_amd.cc b/third_party/amd/python/triton_amd.cc
+index 66e1b21602..23247a3a4f 100644
+--- a/third_party/amd/python/triton_amd.cc
++++ b/third_party/amd/python/triton_amd.cc
+@@ -30,7 +30,7 @@
+ #include "llvm/MC/TargetRegistry.h"
+ #include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/SourceMgr.h"
+-#include "llvm/TargetParser/TargetParser.h"
++#include "llvm/TargetParser/AMDGPUTargetParser.h"
+ #include <array>
+ #include <optional>
+ #include <pybind11/pybind11.h>
+@@ -430,8 +430,7 @@ void init_triton_amd(py::module &&m) {
+         std::unique_ptr<llvm::MCSubtargetInfo> sti(
+             target->createMCSubtargetInfo(triple, arch, features));
+ 
+-        llvm::MCContext ctx(triple, mai.get(), mri.get(), sti.get(), &srcMgr,
+-                            &mcOptions);
++        llvm::MCContext ctx(triple, *mai, *mri, *sti, &srcMgr);
+         std::unique_ptr<llvm::MCObjectFileInfo> mofi(
+             target->createMCObjectFileInfo(ctx, /*PIC=*/false,
+                                            /*LargeCodeModel=*/false));
+@@ -458,7 +457,7 @@ void init_triton_amd(py::module &&m) {
+         std::unique_ptr<llvm::MCAsmParser> parser(
+             createMCAsmParser(srcMgr, ctx, *mcStreamer, *mai));
+         std::unique_ptr<llvm::MCTargetAsmParser> tap(
+-            target->createMCAsmParser(*sti, *parser, *mcii, mcOptions));
++            target->createMCAsmParser(*sti, *parser, *mcii));
+         if (!tap)
+           throw std::runtime_error("assembler initializtion error");
+ 
+diff --git a/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp b/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp
+index b9ec5f7eba..c578209c89 100644
+--- a/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp
++++ b/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp
+@@ -537,9 +537,9 @@ static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
+       /*onlyAttachMLIRArgs=*/true);
+   auto voidTy = void_ty(func->getContext());
+   ptxBuilder.launch(rewriter, loc, void_ty(func->getContext()));
+-  NVVM::Barrier0Op::create(rewriter, loc);
++  NVVM::BarrierOp::create(rewriter, loc);
+   Value address = b.load(i32_ty, sharedMem);
+-  NVVM::Barrier0Op::create(rewriter, loc);
++  NVVM::BarrierOp::create(rewriter, loc);
+   address = b.inttoptr(ptr_ty(func.getContext(), 6), address);
+   return address;
+ }
+@@ -565,7 +565,7 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, size_t size, Value pred,
+       NVVM::ClusterArriveOp::create(b, loc, UnitAttr::get(ctx));
+       NVVM::ClusterWaitOp::create(b, loc, UnitAttr::get(ctx));
+     } else {
+-      NVVM::Barrier0Op::create(b, loc);
++      NVVM::BarrierOp::create(b, loc);
+     }
+     PTXBuilder ptxBuilder;
+     // Calculate the predicate in the inline asm to avoid creating long
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ConvertWarpSpecializeToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ConvertWarpSpecializeToLLVM.cpp
+index aedc5c9ee9..644f3a3807 100644
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ConvertWarpSpecializeToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ConvertWarpSpecializeToLLVM.cpp
+@@ -45,8 +45,8 @@ static void createBarrier(TritonLLVMIRRewriter &b, unsigned barIdx,
+   if (numThreads == 32)
+     LLVM::NVIDIA::createSyncWarp(b.getLoc(), b);
+   else
+-    NVVM::BarrierOp::create(b, b.getLoc(), TypeRange{}, b.i32_val(barIdx),
+-                            b.i32_val(numThreads), {}, Value{});
++    NVVM::BarrierOp::create(b, b.getLoc(), b.i32_val(barIdx),
++                            b.i32_val(numThreads));
+ }
+ 
+ static void createAllBarrier(TritonLLVMIRRewriter &b, unsigned barIdx) {
+@@ -81,7 +81,7 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
+     if (isa<WarpSpecializePartitionsOp>(op))
+       return WalkResult::skip();
+ 
+-    if (auto bar = dyn_cast<NVVM::Barrier0Op>(op)) {
++    if (auto bar = dyn_cast<NVVM::BarrierOp>(op)) {
+       TritonLLVMIRRewriter b(bar.getLoc(), bar);
+       createBarrier(b, kDefaultWarpGroupBarrierIdx, defaultWarpGroupSize);
+       bar.erase();
+@@ -101,7 +101,7 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
+                << " warp group partitions";
+       }
+       unsigned warpGroupSize = threadsPerWarp * op.getPartitionNumWarps()[idx];
+-      partition->walk([&](NVVM::Barrier0Op bar) {
++      partition->walk([&](NVVM::BarrierOp bar) {
+         TritonLLVMIRRewriter b(bar.getLoc(), bar);
+         createBarrier(b, barIdx, warpGroupSize);
+         bar.erase();
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+index d62d399596..e3d1071f57 100644
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/ElementwiseOpToLLVM.cpp
+@@ -690,7 +690,7 @@ struct ClampFOpConversion
+     //   %160 = tt.clamp %158, %cst_6, %cst_7
+ 
+     auto getSplatInitializer = [](Value v) -> std::optional<double> {
+-      DenseIntOrFPElementsAttr denseAttr;
++      DenseTypedElementsAttr denseAttr;
+       if (matchPattern(v, m_Constant(&denseAttr))) {
+         if (denseAttr.isSplat()) {
+           return denseAttr.getSplatValue<APFloat>().convertToDouble();
+diff --git a/third_party/proton/Dialect/lib/Analysis/ScopeIdAllocation.cpp b/third_party/proton/Dialect/lib/Analysis/ScopeIdAllocation.cpp
+index 94a0a62df7..3f7fced378 100644
+--- a/third_party/proton/Dialect/lib/Analysis/ScopeIdAllocation.cpp
++++ b/third_party/proton/Dialect/lib/Analysis/ScopeIdAllocation.cpp
+@@ -297,7 +297,7 @@ void ScopeIdAllocation::visitTerminator(Operation *op,
+     SmallVector<RegionSuccessor> regions;
+     br.getSuccessorRegions(RegionBranchPoint::parent(), regions);
+     for (RegionSuccessor &region : regions) {
+-      if (region.isParent()) {
++      if (region.isOperation()) {
+         successors.emplace_back(br->getBlock(), br->getIterator());
+       } else {
+         Block &block = region.getSuccessor()->front();
+@@ -317,7 +317,7 @@ void ScopeIdAllocation::visitTerminator(Operation *op,
+     SmallVector<RegionSuccessor> regions;
+     br.getSuccessorRegions(operands, regions);
+     for (RegionSuccessor &region : regions) {
+-      if (region.isParent()) {
++      if (region.isOperation()) {
+         Operation *parent = br->getParentOp();
+         successors.emplace_back(parent->getBlock(), parent->getIterator());
+       } else {
+diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/AddSchedBarriers.cpp b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/AddSchedBarriers.cpp
+index d90c35f35e..760cdc7e9e 100644
+--- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/AddSchedBarriers.cpp
++++ b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/AddSchedBarriers.cpp
+@@ -32,8 +32,8 @@ struct AddSchedBarriers
+     auto funcOps = triton::proton::gpu::getTritonFunctions(mod);
+     assert(funcOps.size() == 1 && "Expected exactly one funcOp");
+ 
+-    IntegerAttr zeroAttrValue =
+-        builder.getI32IntegerAttr(static_cast<int32_t>(0));
++    ROCDL::SchedGroupMaskAttr zeroAttrValue =
++        ROCDL::SchedGroupMaskAttr::get(ctx, ROCDL::SchedGroupMask::none);
+ 
+     funcOps[0].walk([&](mlir::triton::proton::gpu::ReadCounterOp op) {
+       auto loc = op.getLoc();
