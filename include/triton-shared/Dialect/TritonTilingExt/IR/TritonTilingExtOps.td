@@ -180,6 +180,16 @@ class TritonTilingExt_TilingOp<string mnemonic> : Op<TritonTilingExt_Dialect, mn
       );
     }
 
+    // Ignore pack/unpack-specific alignment hints for these custom operations.
+    FailureOr<TilingResult> $cppClass::getTiledImplementation(
+      OpBuilder &b,
+      ArrayRef<OpFoldResult> offsets,
+      ArrayRef<OpFoldResult> sizes,
+      ArrayRef<InnerTileAlignment> innerTileAlignments
+    ) {
+      return getTiledImplementation(b, offsets, sizes);
+    }
+
     // Forward each of the implementation to the shared implementation
     FailureOr<TilingResult> $cppClass::generateResultTileValue(
       OpBuilder &b,
@@ -190,6 +200,17 @@ class TritonTilingExt_TilingOp<string mnemonic> : Op<TritonTilingExt_Dialect, mn
       return mlir::ttx::generateResultTileValue<$cppClass>(
         *this, b, resultNumber, offsets, sizes
       );
+    }
+
+    // Ignore pack/unpack-specific alignment hints for these custom operations.
+    FailureOr<TilingResult> $cppClass::generateResultTileValue(
+      OpBuilder &b,
+      unsigned resultNumber,
+      ArrayRef<OpFoldResult> offsets,
+      ArrayRef<OpFoldResult> sizes,
+      ArrayRef<InnerTileAlignment> innerTileAlignments
+    ) {
+      return generateResultTileValue(b, resultNumber, offsets, sizes);
     }
 
     // Implemented as part of MemoryEffectsOpInterface

@@ -38,8 +38,7 @@ vendor_spert_headers "${SPINE_RUNTIME_INSTALL_DIR}"
 # is self-contained: llvm_direct.py / mixed_bridge.py resolve them at runtime
 # (language/smt_rvisa/_mlir_loader.py) without any PYTHONPATH export.
 # Source: arg 4 (optional), the bindings package (top level contains mlir/);
-# defaults to the build LLVM when it ships python_packages (675f09ac does not,
-# so pass the era-matched f6ded0be bindings package explicitly).
+# defaults to the build LLVM when it contains the mlir/ bindings directory.
 if [ -n "${4:-}" ]; then
     vendor_mlir_bindings "${4}"
 else
@@ -56,10 +55,7 @@ git clean -fd 2>/dev/null || true
 # stale CMakeCache.txt left there by a cross build in the same runner
 # workspace poisons the next configure.
 rm -rf build
-for p in ${CUR_DIR}/patch/*.patch; do
-    echo "Applying patch: ${p}"
-    git apply "${p}" || { echo "ERROR: failed to apply patch ${p}"; exit 1; }
-done
+git apply "${CUR_DIR}/patch/triton.patch"
 
 export SPINE_MLIR_INSTALL_DIR=${SPINE_MLIR_INSTALL_DIR}
 export SPINE_RUNTIME_INSTALL_DIR=${SPINE_RUNTIME_INSTALL_DIR}
