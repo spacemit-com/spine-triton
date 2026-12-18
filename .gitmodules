@@ -13,4 +13,4 @@
 [submodule "third_party/spine-runtime"]
 	path = third_party/spine-runtime
 	url = https://gitlab.dc.com:8443/ai/Arch/spine-runtime.git
-	branch = 05e2c40d43d1e0a30d3e4b8491598000ad21726f
+	branch = 83c4d9bcbe26fb0cb6267ba4000f14a69fd4ec7a

@@ -19,7 +19,7 @@ vendor_spert_headers() {
     fi
     mkdir -p backend/include/SpineRuntime
     local h
-    for h in spert.hpp spert_engine.hpp spert_abi.h; do
+    for h in spert.hpp spert_engine.hpp spert_abi.h spert_arch_info.h; do
         [ -f "${rt}/include/${h}" ] && \
             cp "${rt}/include/${h}" "backend/include/SpineRuntime/${h}"
     done

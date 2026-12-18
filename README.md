@@ -87,14 +87,14 @@ for arch in x86_64 riscv64; do
     wget "https://github.com/spacemit-com/spine-mlir/releases/download/0.8.1/spine-mlir.${arch}.0.8.1.tar.gz"
     tar -xzf "spine-mlir.${arch}.0.8.1.tar.gz"
 done
-wget https://github.com/spacemit-com/spine-runtime/releases/download/0.6.3/spine-runtime.riscv64.0.6.3.tar.gz
-tar -xzf spine-runtime.riscv64.0.6.3.tar.gz
+wget https://github.com/spacemit-com/spine-runtime/releases/download/0.7.5/spine-runtime.riscv64.0.7.5.tar.gz
+tar -xzf spine-runtime.riscv64.0.7.5.tar.gz
 wget "https://github.com/spacemit-com/spine-mlir/releases/download/pyenv/py-riscv64-${PYTHON_VERSION}.tar.gz"
 tar -xzf "py-riscv64-${PYTHON_VERSION}.tar.gz"
 
 SPINE_MLIR_X86="$PWD/spine-mlir.x86_64.0.8.1"
 SPINE_MLIR_RISCV64="$PWD/spine-mlir.riscv64.0.8.1"
-SPINE_RUNTIME="$PWD/spine-runtime.riscv64.0.6.3"
+SPINE_RUNTIME="$PWD/spine-runtime.riscv64.0.7.5"
 PY_RISCV_ROOT="$PWD/py-riscv64-${PYTHON_VERSION}"
 ```
 
